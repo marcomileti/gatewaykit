@@ -143,6 +143,28 @@ def test_invalid_api_keys_count_against_the_limit(upstream):
     assert upstream.request_count == 0
 
 
+def test_unauthenticated_traffic_cannot_drain_a_global_bucket(upstream):
+    # Regression: with per: global and rate limiting before auth, anyone without
+    # a key could exhaust the one shared bucket and lock out every real client.
+    config = {
+        "routes": [
+            {
+                "path": "/secure",
+                "methods": ["GET"],
+                "upstream": {"url": upstream.url},
+                "auth": {"type": "api_key", "header": "X-API-Key", "keys": ["good"]},
+                "rate_limit": {"requests": 3, "window": "1h", "strategy": "sliding_window", "per": "global"},
+            }
+        ]
+    }
+    with running_gateway(config) as port:
+        attacks = [send(port, "GET", "/secure", headers={"X-API-Key": f"bad{i}"}).status for i in range(20)]
+        assert set(attacks) == {401}
+        legit = [send(port, "GET", "/secure", headers={"X-API-Key": "good"}).status for _ in range(4)]
+    assert legit == [200, 200, 200, 429]  # the global budget is spent only by authenticated calls
+    assert upstream.request_count == 3
+
+
 def test_ipv4_and_ipv6_clients_get_separate_budgets(upstream):
     import socket
 

@@ -9,11 +9,13 @@ exact Content-Length so client connections stay in sync.
 from __future__ import annotations
 
 import logging
+import re
 import socket
+import string
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 from .gateway import Gateway
 from .pipeline import Request, Response, without_headers
@@ -21,8 +23,17 @@ from .pipeline import Request, Response, without_headers
 log = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
-CLIENT_IDLE_TIMEOUT_SECONDS = 60  # drop idle/slow clients so they can't pin threads
+# Per-read inactivity timeout on client sockets. It bounds each recv(), not the
+# whole request: a client trickling one byte per interval can still hold a
+# thread (slowloris). See DECISIONS.md.
+CLIENT_IDLE_TIMEOUT_SECONDS = 60
 _NO_BODY_STATUSES = frozenset({204, 304})
+
+_DIGITS = re.compile(r"[0-9]+")
+_HEX_DIGITS = re.compile(r"[0-9A-Fa-f]{1,16}")
+_PERCENT_ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
+_BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
 
 
 def client_ip(address: str) -> str:
@@ -38,6 +49,60 @@ class BadRequest(Exception):
     def __init__(self, status: int, code: str, message: str):
         super().__init__(message)
         self.status, self.code, self.message = status, code, message
+
+
+def parse_request_target(target: str) -> tuple[str, str]:
+    """Split a request target into (normalized path, raw query).
+
+    Origin-form (``/path?q``) is split by hand: ``urlsplit("//api/x")`` would
+    read ``api`` as a host and return path ``/x``. Absolute-form
+    (``http://host/path``) is accepted and reduced to its path.
+    """
+    target = target.split("#", 1)[0]
+    if target.startswith("/"):
+        path, _, query = target.partition("?")
+    elif target.lower().startswith(("http://", "https://")):
+        parts = urlsplit(target)
+        path, query = parts.path or "/", parts.query
+    else:
+        raise BadRequest(400, "bad_request", "request target must be an absolute path")
+    return normalize_path(path), query
+
+
+def normalize_path(path: str) -> str:
+    """Canonicalize a path so the router sees what the upstream will see.
+
+    The gateway routes (and authenticates) on this path, but upstreams decode
+    and normalize paths themselves. Any spelling that an upstream could resolve
+    to a *different* route than the router matched must be removed or rejected:
+
+    - percent-encoded unreserved characters are decoded (RFC 3986 §6.2.2.2),
+      so ``/api/%69nternal`` routes as ``/api/internal``; other escapes are
+      kept, upper-cased;
+    - encoded ``/`` or ``\\``, NUL/control characters, a literal backslash,
+      malformed escapes, ``.``/``..`` segments and empty segments (``//``) are
+      rejected with 400.
+    """
+    if _BAD_PERCENT.search(path):
+        raise BadRequest(400, "bad_request", "malformed percent-encoding in path")
+
+    def decode_if_unreserved(match: re.Match) -> str:
+        char = chr(int(match.group(1), 16))
+        if char in _UNRESERVED:
+            return char
+        if char in "/\\" or ord(char) < 0x20 or ord(char) == 0x7F:
+            raise BadRequest(400, "bad_request", "encoded separator or control character in path")
+        return "%" + match.group(1).upper()
+
+    path = _PERCENT_ESCAPE.sub(decode_if_unreserved, path)
+    if "\\" in path or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in path):
+        raise BadRequest(400, "bad_request", "invalid character in path")
+    segments = path.split("/")[1:]
+    if any(segment in (".", "..") for segment in segments):
+        raise BadRequest(400, "bad_request", "dot segments are not allowed in the path")
+    if "" in segments[:-1]:  # a trailing slash is fine; "//" anywhere else is not
+        raise BadRequest(400, "bad_request", "empty path segments are not allowed")
+    return path
 
 
 class GatewayServer(ThreadingHTTPServer):
@@ -108,17 +173,11 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ #
 
     def _read_request(self) -> Request:
-        target = urlsplit(self.path)
-        path = target.path
-        if not path.startswith("/"):
-            raise BadRequest(400, "bad_request", "request target must be an absolute path")
-        if any(segment in ("..", ".") for segment in unquote(path).split("/")):
-            raise BadRequest(400, "bad_request", "dot segments are not allowed in the path")
-
+        path, query = parse_request_target(self.path)
         return Request(
             method=self.command,
             path=path,
-            query=target.query,
+            query=query,
             headers=list(self.headers.items()),
             body=self._read_body(),
             client_ip=client_ip(self.client_address[0]),
@@ -126,25 +185,31 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _read_body(self) -> bytes:
-        transfer_encoding = self.headers.get("Transfer-Encoding")
-        content_length = self.headers.get("Content-Length")
+        # Framing must be unambiguous: if the gateway and an upstream could
+        # disagree on where this body ends, that is a request-smuggling vector
+        # (RFC 9112 §6.3). So: at most one of each header, never both, and
+        # strictly formatted values. Python's int() is too lenient on its own
+        # ("+5", " 5", "1_0" all parse).
+        transfer_encodings = self.headers.get_all("Transfer-Encoding") or []
+        content_lengths = self.headers.get_all("Content-Length") or []
+        if len(transfer_encodings) > 1 or len(content_lengths) > 1:
+            raise BadRequest(400, "bad_request", "duplicate Transfer-Encoding or Content-Length header")
 
-        if transfer_encoding is not None:
-            if content_length is not None:
-                # Ambiguous framing is a request-smuggling vector (RFC 9112 §6.3).
+        if transfer_encodings:
+            if content_lengths:
                 raise BadRequest(400, "bad_request", "both Transfer-Encoding and Content-Length present")
-            if transfer_encoding.strip().lower() != "chunked":
-                raise BadRequest(501, "not_implemented", f"unsupported Transfer-Encoding {transfer_encoding!r}")
+            if transfer_encodings[0].strip().lower() != "chunked":
+                raise BadRequest(
+                    501, "not_implemented", f"unsupported Transfer-Encoding {transfer_encodings[0]!r}"
+                )
             return self._read_chunked()
 
-        if content_length is None:
+        if not content_lengths:
             return b""
-        try:
-            length = int(content_length)
-        except ValueError:
-            raise BadRequest(400, "bad_request", "invalid Content-Length") from None
-        if length < 0:
+        raw_length = content_lengths[0].strip()
+        if not _DIGITS.fullmatch(raw_length):
             raise BadRequest(400, "bad_request", "invalid Content-Length")
+        length = int(raw_length)
         if length > MAX_BODY_BYTES:
             raise BadRequest(413, "payload_too_large", f"request body exceeds {MAX_BODY_BYTES} bytes")
         body = self.rfile.read(length)
@@ -156,10 +221,13 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         body = bytearray()
         while True:
             line = self.rfile.readline(1024)
-            try:
-                size = int(line.split(b";", 1)[0].strip(), 16)
-            except ValueError:
-                raise BadRequest(400, "bad_request", "malformed chunked body") from None
+            # chunk-size = 1*HEXDIG, optionally followed by ";extensions". Anything
+            # else (sign, "0x", "_", empty) is rejected: a negative size would make
+            # rfile.read() block until the client closes the connection.
+            size_field = line.split(b";", 1)[0].rstrip(b"\r\n \t").decode("ascii", errors="replace")
+            if not _HEX_DIGITS.fullmatch(size_field):
+                raise BadRequest(400, "bad_request", "malformed chunk size")
+            size = int(size_field, 16)
             if size == 0:
                 break
             if len(body) + size > MAX_BODY_BYTES:

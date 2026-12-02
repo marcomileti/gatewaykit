@@ -22,7 +22,7 @@ socket ─► server.py ─► gateway.py ─────────► route p
           frame HTTP   404/405, 500 guard    built once per route      handler
 ```
 
-- **`server.py` handles the HTTP wire protocol and nothing else.** It reads request bodies (Content-Length or chunked), enforces the body size limit, rejects requests that carry both `Transfer-Encoding` and `Content-Length` (a request-smuggling risk), and always writes an exact `Content-Length`. It uses `ThreadingHTTPServer` with HTTP/1.1 keep-alive and a 60-second idle timeout, so slow clients can't hold threads open indefinitely.
+- **`server.py` handles the HTTP wire protocol and nothing else.** It reads request bodies (Content-Length or chunked) with strict validation (see "Request hardening"), enforces the body size limit, and always writes an exact `Content-Length`. It uses `ThreadingHTTPServer` with HTTP/1.1 keep-alive.
 - **`gateway.py` dispatches requests and doesn't touch sockets.** `Gateway.handle(Request) -> Response` answers `/health` itself, resolves the route, and runs that route's pre-built handler. Any exception that escapes a pipeline becomes a 500 and is logged.
 - **`pipeline.py`:** a middleware is a plain callable `(request, next_handler) -> Response`. `chain()` wraps the middlewares around the proxy. I chose this over a class hierarchy, a plugin registry, or a separate before/after hook system because it's the smallest abstraction that still covers every feature in the schema:
   - **Short-circuit** by returning a response without calling `next_handler`: auth, rate limiting, an open circuit breaker.
@@ -39,7 +39,7 @@ socket ─► server.py ─► gateway.py ─────────► route p
 - **Port:** the gateway listens on `gateway.port` from the config, or 8080 if it's missing. `--port` overrides it (tests use this). The config path comes from the command-line argument or the `GATEWAYKIT_CONFIG` environment variable.
 - **`/health` always belongs to the gateway**, even if a configured route such as `/` would match it. `GET` and `HEAD` are allowed; other methods get 405.
 - **Error responses are JSON:** `{"error": "<code>", "message": "..."}`. 405 responses include an `Allow` header.
-- **Paths containing `.` or `..` segments are rejected with 400**, including percent-encoded forms like `%2e%2e`. Without this, `/api/public/../internal` could match one route while the upstream resolves it to another.
+- **Request paths are normalised before routing.** Ambiguous spellings are rejected with 400. See "Request hardening".
 - **Forwarded headers:** the gateway sets `Host` to the upstream's address, appends the client IP to `X-Forwarded-For`, and sets `X-Forwarded-Host` and `X-Forwarded-Proto`.
 - **Response bodies are fully buffered, not streamed.** This is simpler, it guarantees an exact `Content-Length`, and response transforms will need the whole body anyway. The cost is memory use and latency on very large responses (see "Next steps").
 - **One upstream connection per request**, closed in `finally` on every code path. There's no connection pooling yet (see "Next steps").
@@ -82,8 +82,39 @@ socket ─► server.py ─► gateway.py ─────────► route p
 - **One lock per limiter, not finer-grained locking.** The locked section is microseconds of dictionary work, so contention is negligible next to a network round trip. Per-key or striped locks would add complexity for no gain at this scale.
 - **Expired-bucket cleanup:** at most once per window, `hit()` removes buckets that no longer count: an old fixed window, or a sliding log whose newest entry has expired. Idle clients therefore can't build up without limit. The cost is O(buckets) once per window. The number of buckets within one window is not capped. Capping it to limit memory when an attacker rotates through many IPs is a "next step".
 - **Rejection:** 429 with `{"error": "rate_limited", "retry_after": N}` and a `Retry-After: N` header, where N is the seconds until a request would be accepted, rounded up, minimum 1. Accepted responses carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`.
-- **Rate limiting runs before auth**, so failed key guesses count against the limit, which slows down key guessing. The trade-off: a client with a valid key behind the same IP as a key-guesser can be throttled. 404 and 405 are decided before any route pipeline runs, so they never count.
+- **Whether rate limiting runs before or after auth depends on `per`.** 404 and 405 are decided before any route pipeline runs, so they never count either way.
+  - **`per: ip` → rate limit first.** Failed key guesses use up the guesser's own bucket, which throttles key guessing. Remaining risk: a legitimate client sharing an IP with a guesser (behind NAT, for example) can be throttled along with it.
+  - **`per: global` → auth first.** An independent review pointed out that the original fixed order (rate limit first) let *unauthenticated* callers drain the route's single shared bucket and lock out every legitimate client: a cheap denial of service. Now only authenticated requests use the shared budget (`test_unauthenticated_traffic_cannot_drain_a_global_bucket`). The cost is that key guessing on such routes isn't rate-limited by the gateway. Constant-time comparison and long random keys limit that risk, and an outer per-IP limit is listed in "Next steps".
+- **The clock is read inside the lock.** The review also found the first version read the clock *before* taking the lock. A thread holding an older timestamp could then enter after a newer one. In the fixed window, it would see an "old" window number and reset the current window's counter. In the sliding window, it would append out of order, which breaks the oldest-first pruning. Reading the clock under the lock means time only moves forward from one locked section to the next (`test_clock_is_read_under_the_lock`).
 - **Tests use a fake clock** to check exact boundaries: the fixed window resets at exactly `k·W`, and a sliding entry expires at exactly `t + W`. Integration tests use 1-hour windows so a burst can never straddle a fixed-window boundary and make the test flaky. The test for the supplied `orders` route (10 s window) waits until the burst can't cross a boundary.
+
+## Request hardening (after independent review)
+
+An independent review found ways to get malformed or ambiguous requests past the parser. Each fix has regression tests in `tests/test_request_hardening.py`.
+
+- **Chunk sizes must be strictly hex digits.** Python's `int(x, 16)` accepts `-5`, `+5`, `0x5` and `5_0`. A negative size made `rfile.read(-5)` read until the connection closed, so one request could pin a server thread. Chunk sizes must now be 1–16 hex digits, optionally followed by `;extensions`. Anything else gets 400.
+- **Framing headers must be single and well-formed.** If the gateway and an upstream could disagree on where a body ends, that is a request-smuggling risk. The server now rejects all of these with 400:
+  - more than one `Content-Length` header, even with equal values;
+  - more than one `Transfer-Encoding` header;
+  - both `Transfer-Encoding` and `Content-Length` together;
+  - any `Content-Length` that isn't plain digits. Python's `int()` would otherwise accept `+3`, ` 3` and `1_0`.
+
+  Transfer codings other than a single `chunked` get 501.
+- **Ambiguous paths can't bypass route auth.** The gateway routes (and so authenticates) on the path it sees, but upstreams decode paths themselves. If the two disagree, a protected route can be reached through a less specific open route. For example, `/api/%69nternal` failed to match `/api/internal` (which requires auth) and fell through to an open `/api` route, whose upstream decoded it back to `/api/internal`. `normalize_path` now runs before routing:
+  - It decodes percent-encoded *unreserved* characters (RFC 3986 §6.2.2.2, which says this doesn't change meaning), so `/api/%69nternal` is routed, authenticated and forwarded as `/api/internal`.
+  - Other percent-escapes are kept but upper-cased.
+  - It rejects with 400: an encoded `/` or `\`, a literal backslash, NUL and control characters, malformed escapes, `.` and `..` segments (encoded or not), and empty segments (`//`).
+  - The request target is split by hand. `urlsplit("//api/x")` would treat `api` as a host and return the path `/x`.
+  - Absolute-form targets (`http://host/path`) are reduced to their path, then normalised.
+  - Python 3.12's `http.server` already collapses *leading* slashes, so `//api/internal` arrives as `/api/internal` and gets 401. The test records that.
+  - Route paths in the config must already be in this normal form, or they could never match, so they're rejected at startup.
+- **Limits of the path normalisation:**
+  - Matching is case-sensitive. An upstream that matches paths case-insensitively and sits behind a broader open route could still be reached as `/API/internal`.
+  - Double encoding (`%2569`) is kept as-is. Only an upstream that decodes twice would treat it as `i`.
+  - `;` path parameters (`/api/internal;x`) aren't interpreted.
+
+  The schema can't express rules for these, and the right behaviour depends on the upstream. The general advice holds: don't put a broader unauthenticated route in front of the same upstream as a protected one.
+- **The client timeout is per read, not per request (corrected).** Earlier notes claimed the 60-second socket timeout stopped slow clients from holding threads. That was wrong. `CLIENT_IDLE_TIMEOUT_SECONDS` limits each individual `recv()`, so it only catches a client that goes *completely* silent. A slow client ("slowloris") that sends one byte every 59 seconds can hold a thread indefinitely, because each byte resets the timer. That covers headers (read line by line) and bodies (read in pieces). `ThreadingHTTPServer` also starts a thread per connection with no cap, so many such clients can exhaust threads and memory. Proper fixes are a total deadline for reading headers and body, plus a bounded worker pool or connection limit. In production this is usually handled by a hardened edge proxy or load balancer in front. Listed in "Next steps".
 
 ## Config handling
 
@@ -134,6 +165,8 @@ Unit tests cover config parsing, the router, path rewriting, and the rate limite
 
 - **Upstream connection pooling with keep-alive.** Opening a TCP connection per request is the biggest latency cost.
 - **Streaming bodies** for routes without transforms, so large responses aren't held in memory.
+- **Defend against slow clients:** a total deadline for reading request headers and body, plus a cap on concurrent connections or a bounded worker pool. Today only per-read idle timeouts exist (see "Request hardening").
+- **An outer per-IP limit on auth failures** for routes with `per: global` limits, where auth runs before the shared bucket.
 - **Graceful shutdown** that drains in-flight requests.
 - **Cap the number of rate-limit buckets per limiter** (evicting the least recently used), so an attacker rotating through many source IPs can't grow memory within a single window.
 - **Trusted-proxy configuration** so `per: ip` can use the real client IP when the gateway sits behind a load balancer.

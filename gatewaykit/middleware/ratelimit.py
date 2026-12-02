@@ -57,9 +57,12 @@ class FixedWindowLimiter:
         self._last_sweep = clock()
 
     def hit(self, key: str) -> Decision:
-        now = self._clock()
-        index = math.floor(now / self.window)
         with self._lock:
+            # Read the clock under the lock so time is non-decreasing across
+            # critical sections. Read outside, a thread holding a stale "now"
+            # could enter after a newer one and reset the current window.
+            now = self._clock()
+            index = math.floor(now / self.window)
             self._maybe_sweep(now, index)
             bucket = self._buckets.get(key)
             if bucket is None or bucket[0] != index:
@@ -98,9 +101,11 @@ class SlidingWindowLimiter:
         self._last_sweep = clock()
 
     def hit(self, key: str) -> Decision:
-        now = self._clock()
-        horizon = now - self.window
         with self._lock:
+            # Clock read under the lock keeps each log sorted (append-only in
+            # time order), which the popleft() pruning below relies on.
+            now = self._clock()
+            horizon = now - self.window
             self._maybe_sweep(now, horizon)
             log = self._logs.get(key)
             if log is None:

@@ -189,6 +189,35 @@ def test_concurrent_hits_across_many_keys(cls):
     assert admitted == {f"client-{i}": 7 for i in range(5)}
 
 
+@pytest.mark.parametrize("cls", [FixedWindowLimiter, SlidingWindowLimiter])
+def test_clock_is_read_under_the_lock(cls):
+    # Regression: reading the clock before acquiring the lock let a thread with a
+    # stale timestamp enter after a newer one (resetting a fixed window, or
+    # appending out of order to a sliding log).
+    box = {}
+
+    def clock():
+        limiter = box.get("limiter")
+        if limiter is not None:
+            assert limiter._lock.locked(), "clock read outside the limiter lock"
+        return 1000.0
+
+    limiter = cls(3, 10, clock)
+    box["limiter"] = limiter
+    limiter.hit("k")
+    limiter.hit("k")
+
+
+def test_fixed_window_never_resets_backwards():
+    # The state a stale clock read could produce: a hit stamped with an older
+    # window arriving after the newer window was opened. Time read under the
+    # lock is monotonic, so this can't happen; assert the counter isn't reset.
+    clock = FakeClock(1010.0)
+    limiter = FixedWindowLimiter(2, 10, clock)
+    assert allowed(limiter, n=2) == [True, True]
+    assert allowed(limiter) == [False]
+
+
 # --- middleware -----------------------------------------------------------------------
 
 

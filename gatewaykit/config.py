@@ -209,6 +209,13 @@ def _route(data: Any, where: str) -> RouteConfig:
         raise ConfigError(f"{where}.path: must start with '/' (got {path!r})")
     if len(path) > 1:
         path = path.rstrip("/")
+    # Request paths are normalized before routing (see server.normalize_path), so
+    # a route path must already be in normal form or it could never match.
+    segments = path.split("/")[1:]
+    if "%" in path or "\\" in path or (len(path) > 1 and "" in segments) or any(s in (".", "..") for s in segments):
+        raise ConfigError(
+            f"{where}.path: must be a plain path without '%', '\\', '//' or dot segments (got {path!r})"
+        )
 
     methods_raw = raw.get("methods")
     if not isinstance(methods_raw, list) or not methods_raw:

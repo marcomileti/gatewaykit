@@ -62,17 +62,23 @@ def build_route_handler(route: RouteConfig, config: GatewayConfig) -> Handler:
     """Assemble the middleware chain for one route. Order matters: outermost first."""
     middlewares: list[Middleware] = []
 
-    # Rate limit first: every attempt counts, including ones with bad API keys,
-    # which also throttles key guessing. Each route gets its own limiter; routes
-    # without an override get their own instance of the global settings.
+    # Each route gets its own limiter; routes without an override get their own
+    # instance of the global settings.
     rate_limit = config.rate_limit_for(route)
-    if rate_limit is not None:
-        middlewares.append(RateLimit(rate_limit))
+    limiter = RateLimit(rate_limit) if rate_limit is not None else None
+    # Config validation only admits auth types implemented here, so no route
+    # with auth configured can ever be served unauthenticated.
+    auth = ApiKeyAuth(route.auth) if route.auth is not None else None
 
-    if route.auth is not None:
-        # Config validation only admits auth types implemented here, so no route
-        # with auth configured can ever be served unauthenticated.
-        middlewares.append(ApiKeyAuth(route.auth))
+    # Order of rate limit vs auth depends on the bucket key:
+    # - per: ip     -> limit first. Bad-key attempts count against the caller's
+    #                  own bucket, throttling key guessing without affecting others.
+    # - per: global -> auth first. Otherwise unauthenticated traffic could drain
+    #                  the single shared bucket and lock out every legitimate client.
+    if limiter is not None and rate_limit.per == "global":
+        middlewares += [m for m in (auth, limiter) if m is not None]
+    else:
+        middlewares += [m for m in (limiter, auth) if m is not None]
 
     if len(route.upstream.targets) > 1:
         log.warning(
