@@ -2,9 +2,25 @@
 
 Hello, Podium team! This file contains what I built, in what order, why, and what I left out. I kept this updated at each milestone. The commit history follows the same order.
 
+## Current state
+
+| Feature | Status |
+|---|---|
+| Config loading and validation (with field-level errors) | Done |
+| Port, CLI argument / environment variable, `/health` | Done |
+| Proxying, 404, 405 | Done |
+| `strip_prefix` | Done |
+| `global_timeout`, per-route `timeout` (total deadline, including connect) | Done |
+| 502/504 error mapping | Done |
+| Request hardening (framing, chunk sizes, path normalisation) | Done |
+| `auth` (API key, with `WWW-Authenticate` challenge) | Done |
+| `rate_limit` / `global_rate_limit` (fixed and sliding window, `per: ip` and `per: global`) | Done |
+| Load balancing (`round_robin`, smooth `weighted_round_robin`) | Done. Unhealthy targets are not skipped (502 or 504 on their turns). |
+| `retry`, `circuit_breaker`, transforms, `health_check` | Not implemented. Accepted and ignored, with a startup warning. |
+
 ## Prioritisation
 
-The brief says a clean gateway that handles three features well beats a brittle one that half-handles six, and that a *different* config will be used for evaluation. So I ordered the work by two questions. What must work for anything else to matter? And what would be dangerous to get half-right?
+The brief says a clean gateway that handles three features well beats a brittle one that half-handles six, and that a *different* config will be used for evaluation. Accordingly I ordered the work by two questions. What must work for anything else to matter? And what would be dangerous to get half-right?
 
 | # | Work | Why at this point |
 |---|---|---|
@@ -17,6 +33,17 @@ The brief says a clean gateway that handles three features well beats a brittle 
 | — | **Not built:** retry, circuit breaker, transforms, health checks | Each is a self-contained middleware or balancer extension (see "Architecture"). I chose depth and tests on 1–6 over shallow versions of these. |
 
 Each milestone was committed only after its tests passed. Between milestones I ran live checks against real processes and had an independent AI reviewer (Agent 2) review the work. The fixes from those are their own commits, so the history shows what was found and when.
+
+### Deliberate scope decisions
+
+I deliberately stopped feature development after authentication, rate limiting, and load balancing were implemented. I spent the remaining time on independent review, regression testing, concurrency verification, and reproducibility rather than on maximising feature coverage.
+
+- **Retries:** deferred because retrying non-idempotent requests can duplicate side effects, and multiple attempts must share one timeout budget.
+- **Circuit breaker:** deferred because correct failure tracking and recovery, with state changing under concurrent requests, need their own implementation and testing.
+- **Health checks:** deferred because background monitoring and health-aware target selection introduce more shared state and lifecycle management.
+- **Request and response transformations:** deferred because incorrect transformations can silently change application semantics or corrupt payloads.
+
+The architecture was designed to accommodate these features later. I prioritised a smaller set of well-tested features over a broader implementation with weaker correctness guarantees.
 
 ## Architecture
 
@@ -33,7 +60,7 @@ socket ─► server.py ─► gateway.py ─────────► route p
   - **Wrap the call**: retry, circuit-breaker bookkeeping.
   - **Change the request or response**: transforms.
 
-  Adding a feature means one callable in `gatewaykit/middleware/` plus one line in `build_route_handler`.
+  Most additional middleware features can be integrated by adding a callable in `gatewaykit/middleware/` and registering it in `build_route_handler`, along with the config validation and tests it needs. This keeps feature-specific logic separate from the HTTP server and the routing layer.
 - **Each route's handler is built once at startup.** Each feature's state belongs to the object for that route, never to a global: rate-limit buckets (`RateLimit`), balancer position (`UpstreamProxy.balancer`), and later breaker state.
 - **`router.py`:** the longest matching prefix wins, matching only on whole path segments, so `/api/users` does not match `/api/usersettings`. Order in the config doesn't matter. If the longest matching route doesn't allow the method, the answer is 405, even when a shorter route would allow it: the most specific route owns the path.
 - **Header handling:** headers are kept as lists of `(name, value)` pairs, so duplicates such as multiple `Set-Cookie` headers survive. Hop-by-hop headers are removed in both directions, including any named in the `Connection` header.
@@ -48,12 +75,12 @@ socket ─► server.py ─► gateway.py ─────────► route p
 - **Forwarded headers:** the gateway sets `Host` to the upstream's address, appends the client IP to `X-Forwarded-For`, and sets `X-Forwarded-Host` and `X-Forwarded-Proto`.
 - **Response bodies are fully buffered, not streamed.** This is simpler, it guarantees an exact `Content-Length`, and response transforms would need the whole body anyway. The cost is memory use and latency on very large responses (see "Next steps").
 - **One upstream connection per request**, closed in `finally` on every code path. There's no connection pooling (see "Next steps").
-- **Limits:** request bodies are capped at 10 MiB (larger ones get 413) and upstream response bodies at 50 MiB (larger ones get 502). The listen backlog is raised from Python's default of 5 to 128, so bursts of concurrent requests aren't refused.
+- **Limits:** request bodies are capped at 10 MiB (larger ones get 413) and upstream response bodies at 50 MiB (larger ones get 502). The listen backlog is raised from 5 to 128 to better absorb bursts of concurrent connections. That makes refused connections less likely, but it doesn't limit active connections or worker threads.
 
 ## Prefix stripping, timeouts, upstream errors
 
 - **`strip_prefix`:** the route prefix is cut off on a whole-segment boundary, so `/api/products/123` becomes `/123`, and `/api/products` on its own becomes `/`. The query string is always kept. If an upstream URL has its own path (`http://host/v2`), that path is added in front: `/v2/123`.
-- **The timeout covers the whole upstream exchange, not each read.** `upstream.timeout` overrides `gateway.global_timeout`. The deadline covers connecting, sending, waiting for headers, and reading the body. Before each socket operation, the socket timeout is set to the time left before the deadline. A plain socket timeout only limits each individual `recv()`, so an upstream sending one byte every few seconds would never trigger it (`test_timeout_is_a_total_deadline_not_per_read`).
+- **The timeout is a shared deadline for the upstream exchange,** not an independent timeout for each read. `upstream.timeout` overrides `gateway.global_timeout`. Connecting, sending, waiting for headers, and reading the response body all share this budget. Before each socket operation the proxy controls, the socket timeout is set to the time remaining. This stops a slowly trickling response from getting a fresh timeout on every read (`test_timeout_is_a_total_deadline_not_per_read`). DNS resolution is a documented exception (below).
 - **Error mapping:**
   - Deadline exceeded → **504** `gateway_timeout`.
   - Connection refused, reset, DNS failure, malformed or cut-off reply, or a body over 50 MiB → **502** `bad_gateway`.
@@ -61,15 +88,15 @@ socket ─► server.py ─► gateway.py ─────────► route p
   - Every failure is logged with the upstream, method and path.
 - **Connecting also counts against the deadline** (found by live testing). Python's `socket.create_connection` applies its timeout to *each* address a hostname resolves to, one after another. So `localhost` (which resolves to both `::1` and `127.0.0.1`) could take twice the route timeout. The proxy uses its own connect function that gives each address attempt only the time left. DNS lookup itself is still not time-limited, because the standard library offers no timeout for it. That is acceptable for the IP and `localhost` upstreams used here.
 - **Listening on IPv6 and IPv4 by default** (found by live testing). The gateway binds `::` with IPv4 also accepted, and falls back to `0.0.0.0` if IPv6 isn't available. The mock upstream's `host="::"` option behaves the same way (`tests/test_mock_upstream.py`), except that a port already in use is reported, never retried on IPv4. With IPv4 only, a client that resolves `localhost` to `::1` first stalled for about 2 s per request on Windows. A live test measured this before the fix: every request was about 2 s slow.
-- **A known platform quirk:** on Windows, connecting to a port nobody is listening on takes about 2 s per address, because the OS retries after being refused. A plain `socket.connect()` shows the same delay. So a dead `localhost` upstream returns 502 after about 4 s on Windows, and immediately on Linux. The deadline fix above means this delay can never exceed the route's timeout.
+- **An observed platform-specific behaviour:** on the Windows development machine, connecting to a port nobody is listening on takes about 2 s per address. A plain `socket.connect()` shows the same delay. So a dead `localhost` upstream can take about 4 s to return 502, when the route's timeout allows that long. Connection attempts share the route's remaining timeout budget. Refused connections may behave differently on other operating systems; I haven't measured the timing on Linux or macOS.
 - **Slow upstreams don't block other requests.** The proxy path has no shared mutable state apart from the balancer's brief `choose()`, so a slow upstream only occupies its own thread (`test_slow_upstream_does_not_block_other_requests`).
 
 ## API key auth
 
 - **A missing key and a wrong key both return 401** `{"error": "unauthorized"}`. I used 401 rather than 403 because the client hasn't authenticated at all. The two cases share a status code so the response doesn't reveal whether a given key exists, though the messages differ to help legitimate callers debug.
 - **Every 401 includes a `WWW-Authenticate` challenge,** because RFC 9110 §11.6.1 requires one. API keys have no registered scheme, so it uses the common form `ApiKey header="<configured header>"`, which tells the client where to send the key. The header name is escaped as a quoted string. Successful responses have no challenge.
-- **Keys are compared in constant time.** `hmac.compare_digest` is run against *every* configured key with no early exit, so response timing reveals neither a partial match nor which key matched.
-- **The key header is removed before forwarding, including every duplicate** (matched case-insensitively). Upstreams never see client credentials, so a leaky upstream log can't expose them. If a client sends the header twice, the first value is the one checked.
+- **Key comparison mitigates timing leaks.** `hmac.compare_digest` is run against *every* configured key with no early exit. This reduces timing differences caused by a partial match or by where the matching key sits in the list. It defends against comparison-based timing attacks; it doesn't make the whole HTTP request take constant time.
+- **The key header is removed before forwarding, including every duplicate** (matched case-insensitively). This keeps the client's credential out of upstream request logs. If a client sends the header more than once, the first value is the one checked. Rejecting duplicate credential headers outright would be a stricter policy to consider for production.
 - **The header name comes from the config,** must be a legal HTTP header name (checked when the config loads), and is matched case-insensitively. Values are case-sensitive and must match exactly; there's no trimming.
 - **Routing runs before auth,** so 404 and 405 come back before any key is checked. Those answers depend only on the public route table, so they reveal nothing about keys.
 - **No fallback is needed.** Config validation only accepts `type: api_key`, so an unknown auth type such as `jwt` fails at startup. A route that asks for authentication can therefore never be served without it.
@@ -83,24 +110,25 @@ socket ─► server.py ─► gateway.py ─────────► route p
 - **IPv4 clients are normalised.** On the dual-stack socket an IPv4 client appears as `::ffff:1.2.3.4`. The server converts it back to `1.2.3.4`, so per-IP limits and `X-Forwarded-For` see one consistent address (`test_ipv4_and_ipv6_clients_get_separate_budgets`).
 - **Fixed window:** a counter for each key in windows lined up on the clock, `[k·W, (k+1)·W)`. It's cheap, but it allows up to 2× the limit in a short burst that straddles a boundary. A unit test documents this deliberately.
 - **Sliding window:** an exact log of the timestamps of accepted requests for each key. A request accepted at `t` stops counting at exactly `t + W`. There is no boundary burst, and rejected requests don't use up capacity. Memory is O(limit) for each active key, which is fine for typical gateway limits (tens to hundreds). For very large limits I'd switch to the sliding-window *counter* approximation (two counters per key).
-- **Thread safety:** each limiter has one lock. `hit()` reads the clock, checks the limit, and records the request inside a single locked step. The lock covers only dictionary and deque operations, and it's released before the middleware calls the rest of the pipeline. Reading the clock *inside* the lock matters (see "Review findings"): it means time only moves forward from one locked section to the next. Tests:
+- **Thread safety:** each limiter has one lock. `hit()` reads the clock, checks the limit, and records the request inside a single locked step. The lock covers only dictionary and deque operations, and it's released before the middleware calls the rest of the pipeline. Reading the clock *inside* the lock matters (see the appendix, "Review findings"): it means time only moves forward from one locked section to the next. Tests:
   - A barrier releases 50 threads onto a limit of 10, ten rounds per strategy: exactly 10 get through every time.
   - 100 threads across 5 keys: each key gets exactly its limit.
   - 50 concurrent HTTP requests end to end: exactly 10 responses with 200, 40 with 429, and the mock upstream's counter shows exactly 10 requests reached it.
-- **One lock per limiter, not finer-grained locking.** The locked section is microseconds of dictionary work, so contention is negligible next to a network round trip. Per-key or striped locks would add complexity for no gain at this scale.
+- **One lock per limiter, not finer-grained locking.** Most work inside the locked section is small dictionary and deque updates, though the periodic bucket cleanup costs more. One lock per limiter keeps synchronisation simple. Per-key or striped locks would be worth considering if profiling showed real contention at higher traffic.
 - **Expired-bucket cleanup:** at most once per window, `hit()` removes buckets that no longer count: an old fixed window, or a sliding log whose newest entry has expired. Idle clients therefore can't build up without limit. The cost is O(buckets) once per window. The number of buckets within one window is not capped (see "Next steps").
 - **Rejection:** 429 with `{"error": "rate_limited", "retry_after": N}` and a `Retry-After: N` header, where N is the seconds until a request would be accepted, rounded up, minimum 1. Accepted responses carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`.
 - **Upstream `X-RateLimit-*` headers are replaced.** The gateway's limit is the one the client is actually subject to. So on accepted responses, every `X-RateLimit-*` header from the upstream is removed (any capitalisation, including ones the gateway doesn't set, such as `X-RateLimit-Reset`) before the gateway's own are added. Clients never see two conflicting values.
 - **Whether rate limiting runs before or after auth depends on `per`.** 404 and 405 are decided before any route pipeline runs, so they never count either way.
   - **`per: ip` → rate limit first.** Failed key guesses use up the guesser's own bucket, which throttles key guessing. Remaining risk: a legitimate client sharing an IP with a guesser (behind NAT, for example) can be throttled along with it.
   - **`per: global` → auth first.** Otherwise unauthenticated callers could drain the route's single shared bucket and lock out every legitimate client. This applies whether the `per: global` limit is the route's own or inherited from the global default. The cost is that key guessing on such routes isn't rate-limited by the gateway. Constant-time comparison and long random keys limit that risk.
-- **Tests use a fake clock** to check exact boundaries: the fixed window resets at exactly `k·W`, and a sliding entry expires at exactly `t + W`. Integration tests use 1-hour windows so a burst can never straddle a fixed-window boundary and make the test flaky. The test for the supplied `orders` route (10 s window) waits until the burst can't cross a boundary.
+- **Tests use a fake clock** to check exact boundaries: the fixed window resets at exactly `k·W`, and a sliding entry expires at exactly `t + W`. Integration tests use 1-hour windows, so a burst is very unlikely to cross a fixed-window boundary. The test for the supplied `orders` route (10 s window) times its burst so it doesn't cross one.
 
 ## Load balancing
 
 - **The strategy follows `balance`:** `round_robin` → `RoundRobin`, `weighted_round_robin` → `SmoothWeightedRoundRobin`. A route with one target (`url`, or a one-item `targets` list) uses `SingleTarget`, which has no state and no lock. `balance` defaults to `round_robin` when omitted.
 - **`round_robin` ignores weights, with a warning.** That's the literal meaning of plain round robin, and the config gives each strategy its own name. A config that wants weights asks for `weighted_round_robin`. The spec doesn't say `round_robin` should use weights, so I kept this behaviour. But a route with `round_robin` and any weight other than 1 now logs a startup warning naming the route and its weights and suggesting `weighted_round_robin`, so the even split is never a surprise (`test_round_robin_with_weights_warns_at_startup`). Weights must be integers ≥ 1; zero is rejected when the config loads.
 - **Weighted uses smooth weighted round robin** (nginx's algorithm) rather than repeating each target `weight` times in a row. Each pick adds every target's weight to a running score, picks the highest score (ties go to the earliest target in the config), and subtracts the total weight from the winner. Over any run of `sum(weights)` picks, each target gets exactly `weight` turns, and they're spread out: 3:1 gives `A A B A`, not `A A A B`, so the lighter target never waits a whole block. Tests check nginx's reference sequence for 5:1:1 and exact shares for several weight sets.
+- **Cost:** selection is O(n) per request for n targets, with O(n) score state; plain round robin is O(1). Smooth weighted round robin gives a predictable spread with a simple implementation, which suits the small upstream groups a gateway like this expects.
 - **Each route has its own balancing state.** Each route's `UpstreamProxy` builds its own balancer at startup, so two routes listing the same URLs rotate independently. The test alternates requests between two such routes: with one shared rotation, one route would always get target A and the other always B (`test_routes_balance_independently`).
 - **Only accepted requests take a turn.** The balancer is called from the proxy at the end of the pipeline. A request rejected with 401 (auth) or 429 (rate limit) never reaches `choose()`, so it doesn't advance the rotation. Integration tests use an odd number of rejections, so a rotation that wrongly advanced would send the next accepted request to the other target (`test_rejected_auth_requests_do_not_advance_rotation`, `test_rate_limited_requests_do_not_advance_rotation`).
 - **Thread safety:** each balancer has one lock, held only while it reads and updates its rotation position or scores. `UpstreamProxy` calls `choose()` and gets the target after the lock is released, so all network I/O runs unlocked. The evidence comes in two kinds:
@@ -108,13 +136,13 @@ socket ─► server.py ─► gateway.py ─────────► route p
   - **Stress and integration tests (supporting evidence, not proof).** 50 threads × 60 picks give the exact totals correct locking predicts. 40 concurrent HTTP requests on a 3:1 route split exactly 30/10, both in what clients received and in what the mocks counted. Four 1-second upstream calls through one balancer finish in about 1 s, not 4 s, so the lock isn't held during the upstream call. Passing runs are consistent with no races, but thread scheduling and the GIL can hide a race, which is why the deterministic tests exist. The concurrent tests use a helper that collects every response, re-raises any worker exception, and checks every status. A crashed request can't silently disappear from the results.
 - **For the supplied config,** `/api/products` sends `A A B A …` across `:3003`/`:3004`. 80 real requests reach them exactly 60/20, and `strip_prefix` applies on both targets. (80, not more, keeps the test under the supplied global default of 100 requests per IP per minute.)
 - **Limitation: unhealthy targets are not skipped.** `health_check` and `retry` aren't implemented, so a failing target keeps getting its turns, and each of those requests fails (`test_failed_target_is_not_skipped`). The other targets are unaffected.
-  - **What the client sees depends on how the target fails.** An unreachable target (connection refused or reset, DNS failure) returns **502**: quickly on Linux, after about 2 s per address on Windows. A target that accepts the connection but hangs returns **504** once the route's timeout expires. That client waits the full timeout (5–30 s with the supplied config), which also holds a gateway thread that long.
+  - **What the client sees depends on how the target fails.** An unreachable target returns **502**, whether the connection is refused or reset. A target that accepts the connection but hangs returns **504** once the route's timeout runs out (5–30 s with the supplied config). How long a refused connection takes varies by operating system. A hanging upstream also holds a gateway thread for as long as the request waits.
   - **How often requests fail depends on the weights.** With `weighted_round_robin`, a failing target with weight `w` fails `w / sum(weights)` of the route's requests. On the supplied `/api/products` route, a dead `:3003` (weight 3) fails 75% of requests, and a dead `:3004` (weight 1) fails 25%. With `round_robin`, each of `n` targets fails `1/n` of requests, whatever its configured weight.
   - Passive failure tracking plus `health_check` would let the balancer skip unhealthy targets. That's the natural next step, and the `Balancer.choose()` interface leaves room for it.
 
 ## Request hardening
 
-These details are the server-side fixes from the review (see "Review findings and regression tests"). The tests are in `tests/test_request_hardening.py`.
+These details are the server-side fixes from the review (see "Appendix: Review findings and regression tests"). The tests are in `tests/test_request_hardening.py`.
 
 - **Chunk sizes must be strictly hex digits.** Python's `int(x, 16)` accepts `-1`, `-5`, `+5`, `0x5` and `5_0`. Negative sizes went wrong in two ways:
   - A chunk size of `-1` made `rfile.read(-1)` read until the client closed the connection, so one request could pin a server thread.
@@ -144,7 +172,101 @@ These details are the server-side fixes from the review (see "Review findings an
   The schema can't express rules for these, and the right behaviour depends on the upstream. The general advice holds: don't put a broader unauthenticated route in front of the same upstream as a protected one.
 - **The client timeout is per read, not per request.** `CLIENT_IDLE_TIMEOUT_SECONDS` (60 s) limits each individual `recv()`, so it only catches a client that goes *completely* silent. A slow client ("slowloris") that sends one byte every 59 seconds can hold a thread indefinitely, because each byte resets the timer. That covers headers (read line by line) and bodies (read in pieces). `ThreadingHTTPServer` also starts a thread per connection with no cap, so many such clients can exhaust threads and memory. Proper fixes are a total deadline for reading headers and body, plus a bounded worker pool or connection limit. In production this is usually handled by a hardened edge proxy or load balancer in front. (An earlier version of this file wrongly claimed the timeout stopped slow clients.)
 
-## Review findings and regression tests
+## Config handling
+
+- The YAML is parsed into frozen dataclasses once, at startup. A malformed config stops the gateway with exit code 2 and a message naming the exact field, for example `routes[1].upstream.timeout: invalid duration '5x'`. It fails at startup rather than on the first request.
+- Durations accept `ms`, `s`, `m`, `h`, or a bare number of seconds. Zero and negative values are rejected.
+- Unknown keys produce a warning and are otherwise ignored. This keeps config loading flexible while making unrecognised settings visible. The trade-off is that a misspelled field doesn't stop startup. For production I'd consider a strict mode that rejects unknown keys.
+- Each route specifies exactly one of `upstream.url` or `upstream.targets`. A single `url` is stored as a one-target list, so the rest of the code only deals with target lists.
+- Duplicate route paths are rejected, because which one should win would be ambiguous.
+- Trailing slashes on route paths are removed, so `/svc/` and `/svc` behave the same. Route paths may not contain `%`, `\`, `//` or dot segments (see "Request hardening").
+- `auth.header` must be a valid HTTP header name. Spaces, colons, non-ASCII characters and CR/LF are rejected.
+- Optional sections set to `null` are treated as absent: `rate_limit: null` inherits the global limit, and `auth: null` means no auth.
+
+## Fallback behaviour for unimplemented sections
+
+The supplied config must load even though it contains sections outside the implemented scope. For this assessment, the config loader accepts those optional sections and logs a warning at startup that they aren't enforced.
+
+Authentication was treated differently during development: routes that required it were unavailable until the check was implemented. In production, whether an unsupported feature should stop startup would depend on the deployment's security and availability requirements.
+
+| Section | Behaviour |
+|---|---|
+| `retry`, `circuit_breaker`, `request_transform`, `response_transform`, `health_check` | Accepted as raw data (it must be a mapping) and ignored, with a warning at startup. Requests are tried once and passed through unchanged. |
+| `auth` (history) | Before auth was built, routes that configured it returned **503** `feature_unavailable`, so a protected upstream was never exposed without its check. |
+| `rate_limit`, multiple `targets` (history) | Before they were built: limits were parsed but not enforced, and all traffic went to the first target. |
+
+## Testing approach
+
+One command, `python -m pytest`, runs the whole suite: 289 tests in about 22 s. The tests need nothing outside the repo. **None were skipped on the development machine** (Windows 11, CPython 3.12). On other machines a few tests can skip, always with a reason: the supplied-config tests if ports 3001–3006 are busy, and IPv6 tests on hosts without IPv6 or dual-stack sockets.
+
+**Clean installation check.** I also verified the submission from a fresh local clone, with the development virtual environment out of reach. Following the README's Windows instructions, the dependencies installed and all 289 tests passed, none skipped. I then followed the README's startup steps and checked four things over real HTTP: `/health`, forwarding on the weighted route with the prefix stripped, requests with and without a valid key, and a wrong method getting 405. This shows the repository works outside my own development environment.
+
+- **Integration tests over real sockets:** a real gateway in front of real mock upstreams (`mock_upstream.py`). The mocks echo requests and provide slow, slow-drip, chunked, dropped-connection and fixed-status endpoints, plus a request counter used to prove that rejected requests never reach the upstream.
+- **Three kinds of config:**
+  - The supplied `gateway.yaml`, with mocks started on the ports it lists (13 tests, plus the supplied 3:1 balancing test).
+  - An alternative YAML file with different paths, ports, methods, timeouts and base paths.
+  - Many small inline configs.
+- **The real entry point** `python -m gatewaykit` is tested as a subprocess: config path from the command line and from the environment variable, and exit code 2 on a bad config.
+- **Raw-socket tests** send malformed HTTP that `http.client` would refuse to send.
+- **Unit tests** cover config parsing, the router, path rewriting, the rate limiters (fake clock, clock read under the lock, thread races) and the balancers (exact pick sequences, deterministic lock-held checks, concurrent selection).
+- **Concurrency tests are supporting evidence, not proof.** Exact totals under 50 threads are what correct locking predicts, but scheduling can hide a race. So each lock-protected component also has a deterministic test that checks its state is only touched under the lock (`test_clock_is_read_under_the_lock`, the balancer lock tests).
+- **Python versions:** tested on CPython 3.12 (Windows 11). Expected to work on 3.10 or newer, because the code uses `from __future__ import annotations` and no APIs newer than 3.10. That hasn't been tested on 3.10, 3.11, Linux or macOS.
+- **Avoiding flaky tests:** windows are long wherever exact counts are asserted. The concurrency and hardening tests were rerun several times during development, and the full suite three times after the two agents' work was combined, with identical results.
+
+## How I used AI tools
+
+I used Claude Code throughout, in two separate sessions, with me directing and approving all the work:
+
+- **Agent 1**, the implementing session, wrote the gateway, the tests and these documents.
+- **Agent 2**, a separate Claude Code session, acted as the independent reviewer. It also implemented one round of auth and rate-limit follow-ups.
+- **ChatGPT** was an advisory tool. I used it for architectural planning and milestone prioritisation, for interpreting review findings, for coordinating the two Claude Code sessions, and for evaluating the final documentation. Its recommendations informed my decisions about scope, correctness, testing, and submission readiness.
+
+Neither session acted on its own authority. I set the scope and constraints of each step, passed review findings between sessions, approved each milestone before work moved on, and decided when to commit.
+
+1. **Plan before code.** The first prompt asked for an architecture, an implementation order, assumptions and a testing strategy, with no code ("Do not implement yet"). Implementation started only after I approved the plan, with extra requirements added at that point.
+2. **Gated milestones.** Each instruction named the milestone, constraints (no proxy libraries, nothing hardcoded from the example config, locks never held during I/O), and a **stop point**: "stop after X and report". At each stop I reviewed the report, test results and commits before approving the next step. Every milestone was committed separately after its tests passed.
+3. **Verification beyond unit tests.** I asked for verification against real processes with real HTTP, not just pytest. That surfaced the per-address connect timeout and the dual-stack stall, both invisible in the in-process tests.
+4. **Independent AI review.** Agent 2, a separate Claude Code session, reviewed Agent 1's work three times: request handling and rate limiting, then load balancing, then the documentation. I read each set of findings and passed them to Agent 1 as a targeted list ("keep changes targeted, avoid rewrites"). Each finding was fixed with a regression test, or documented where a fix would be out of scope. The findings and their tests are listed in "Appendix: Review findings and regression tests".
+5. **Two sessions in parallel.** Agent 2 also implemented the auth and rate-limit follow-ups while Agent 1 built load balancing at the same time. I set explicit rules:
+   - Each agent owned specific files and must not edit the other's.
+   - No `git add .`: only explicit-path staging.
+   - Agent 1 added its own load-balancing test file instead of touching shared helpers.
+   - The combined test run waited until both agents had committed.
+
+   One existing supplied-config test relied on load-balancing order. Agent 1 flagged it instead of editing a file it didn't own. Agent 2's commit made that test independent of order.
+6. **Checking the AI's claims.** The agents were told to report what actually happened and to fix failures before moving on. Things that caught them out, and were corrected:
+   - a test that could never fail;
+   - a test whose comment claimed more than it checked, and another whose comment described the wrong failure pattern;
+   - stress tests described as proof of race freedom when they are only evidence;
+   - documentation that overstated slow-client protection;
+   - an expected status that turned out to be wrong because of standard-library behaviour (`//` collapsing).
+
+My role was to direct implementation priorities, evaluate the agents' findings, approve architectural decisions, and decide when the implementation was tested well enough to move on. The AI tools sped up implementation and verification; the scope decisions and acceptance criteria stayed under my direction.
+
+## Next steps
+
+There's a difference between completing the remaining assessment features and hardening the gateway for production, so I've listed them separately.
+
+**Completing feature coverage**
+
+1. **Health-aware balancing:** active health probes plus passive failure tracking, so unhealthy upstreams drop out of selection.
+2. **Retries:** bounded retry policies that respect the original request's deadline and don't repeat non-idempotent operations.
+3. **Circuit breaker:** failure tracking under the lock, with the standard closed/open/half-open state machine and controlled recovery.
+4. **Request and response transformations:** validated transformations in the middleware pipeline, with correct handling of headers and bodies.
+
+**Production hardening**
+
+1. **Bound incoming resource use:** a total deadline for reading each request, plus a cap on connections or worker threads, to protect against slow clients and resource exhaustion.
+2. **Bound rate-limiter memory:** a maximum bucket count, with an eviction or rejection policy that doesn't let clients escape active limits.
+3. **More protection for auth:** an outer per-IP limit on failed attempts for routes with global rate limits.
+4. **Trusted-proxy configuration:** let per-IP limits use verified client addresses behind trusted infrastructure.
+5. **Connection management:** evaluate upstream connection pooling and keep-alive to avoid opening a new connection for every request.
+6. **Streaming:** stream request and response bodies where full buffering isn't needed.
+7. **Observability and lifecycle:** structured access logs, per-route and upstream-health metrics, and graceful shutdown.
+
+These were deliberately deferred so the implemented features could get dedicated correctness and concurrency testing, both unit and integration, within the assessment's time limit.
+
+## Appendix: Review findings and regression tests
 
 Problems the unit tests had missed came from live testing and two independent reviews. The five groups below are in the order the work happened. Each finding was fixed with a regression test, or documented where noted.
 
@@ -193,100 +315,3 @@ Problems the unit tests had missed came from live testing and two independent re
 - `auth.header` is now checked against RFC 9110's rules for header names when the config loads (`test_valid_auth_header_names_accepted`, plus invalid cases in `test_malformed_config_reports_location`).
 - `rate_limit: null` inheritance is now documented and tested.
 - I removed one misleading test. `test_fixed_window_never_resets_backwards` claimed to cover the stale-clock race, but its clock never moved, so it only re-checked an ordinary limit. The real guard is `test_clock_is_read_under_the_lock`.
-
-## Config handling
-
-- The YAML is parsed into frozen dataclasses once, at startup. A malformed config stops the gateway with exit code 2 and a message naming the exact field, for example `routes[1].upstream.timeout: invalid duration '5x'`. It fails at startup rather than on the first request.
-- Durations accept `ms`, `s`, `m`, `h`, or a bare number of seconds. Zero and negative values are rejected.
-- Unknown keys produce a warning and are otherwise ignored. A typo then shows up in the logs without making an otherwise valid config fail to load.
-- Each route specifies exactly one of `upstream.url` or `upstream.targets`. A single `url` is stored as a one-target list, so the rest of the code only deals with target lists.
-- Duplicate route paths are rejected, because which one should win would be ambiguous.
-- Trailing slashes on route paths are removed, so `/svc/` and `/svc` behave the same. Route paths may not contain `%`, `\`, `//` or dot segments (see "Request hardening").
-- `auth.header` must be a valid HTTP header name. Spaces, colons, non-ASCII characters and CR/LF are rejected.
-- Optional sections set to `null` are treated as absent: `rate_limit: null` inherits the global limit, and `auth: null` means no auth.
-
-## Fallback behaviour for unimplemented sections
-
-The whole supplied config must load, including features that aren't built. My rule: **fail closed for security features and fail open for everything else.** Each of these is logged at startup so nothing is silently ignored.
-
-| Section | Behaviour |
-|---|---|
-| `retry`, `circuit_breaker`, `request_transform`, `response_transform`, `health_check` | Accepted as raw data (it must be a mapping) and ignored, with a warning at startup. Requests are tried once and passed through unchanged. |
-| `auth` (history) | Before auth was built, routes that configured it returned **503** `feature_unavailable`, so a protected upstream was never exposed without its check. |
-| `rate_limit`, multiple `targets` (history) | Before they were built: limits were parsed but not enforced, and all traffic went to the first target. |
-
-## Current state
-
-| Feature | Status |
-|---|---|
-| Config loading and validation (with field-level errors) | Done |
-| Port, CLI argument / environment variable, `/health` | Done |
-| Proxying, 404, 405 | Done |
-| `strip_prefix` | Done |
-| `global_timeout`, per-route `timeout` (total deadline, including connect) | Done |
-| 502/504 error mapping | Done |
-| Request hardening (framing, chunk sizes, path normalisation) | Done |
-| `auth` (API key, with `WWW-Authenticate` challenge) | Done |
-| `rate_limit` / `global_rate_limit` (fixed and sliding window, `per: ip` and `per: global`) | Done |
-| Load balancing (`round_robin`, smooth `weighted_round_robin`) | Done. Unhealthy targets are not skipped (502 or 504 on their turns). |
-| `retry`, `circuit_breaker`, transforms, `health_check` | Not implemented. Accepted and ignored, with a startup warning. |
-
-## Testing approach
-
-One command, `python -m pytest`, runs the whole suite: 289 tests in about 22 s. The tests need nothing outside the repo. **None were skipped on the development machine** (Windows 11, CPython 3.12). On other machines a few tests can skip, always with a reason: the supplied-config tests if ports 3001–3006 are busy, and IPv6 tests on hosts without IPv6 or dual-stack sockets.
-
-- **Integration tests over real sockets:** a real gateway in front of real mock upstreams (`mock_upstream.py`). The mocks echo requests and provide slow, slow-drip, chunked, dropped-connection and fixed-status endpoints, plus a request counter used to prove that rejected requests never reach the upstream.
-- **Three kinds of config:**
-  - The supplied `gateway.yaml`, with mocks started on the ports it lists (13 tests, plus the supplied 3:1 balancing test).
-  - An alternative YAML file with different paths, ports, methods, timeouts and base paths.
-  - Many small inline configs.
-- **The real entry point** `python -m gatewaykit` is tested as a subprocess: config path from the command line and from the environment variable, and exit code 2 on a bad config.
-- **Raw-socket tests** send malformed HTTP that `http.client` would refuse to send.
-- **Unit tests** cover config parsing, the router, path rewriting, the rate limiters (fake clock, clock read under the lock, thread races) and the balancers (exact pick sequences, deterministic lock-held checks, concurrent selection).
-- **Concurrency tests are supporting evidence, not proof.** Exact totals under 50 threads are what correct locking predicts, but scheduling can hide a race. So each lock-protected component also has a deterministic test that checks its state is only touched under the lock (`test_clock_is_read_under_the_lock`, the balancer lock tests).
-- **Python versions:** tested on CPython 3.12 (Windows 11). Expected to work on 3.10 or newer, because the code uses `from __future__ import annotations` and no APIs newer than 3.10. That hasn't been tested on 3.10, 3.11, Linux or macOS.
-- **Avoiding flaky tests:** windows are long wherever exact counts are asserted. The concurrency and hardening tests were rerun several times during development, and the full suite three times after the two agents' work was combined, with identical results.
-
-## How I used AI tools
-
-I used Claude Code throughout, in two separate sessions, with me directing and approving all the work:
-
-- **Agent 1**, the implementing session, wrote the gateway, the tests and these documents.
-- **Agent 2**, a separate Claude Code session, acted as the independent reviewer. It also implemented one round of auth and rate-limit follow-ups.
-
-Neither session acted on its own authority. I set the scope and constraints of each step, passed review findings between sessions, approved each milestone before work moved on, and decided when to commit.
-
-1. **Plan before code.** The first prompt asked for an architecture, an implementation order, assumptions and a testing strategy, with no code ("Do not implement yet"). Implementation started only after I approved the plan, with extra requirements added at that point.
-2. **Gated milestones.** Each instruction named the milestone, constraints (no proxy libraries, nothing hardcoded from the example config, locks never held during I/O), and a **stop point**: "stop after X and report". At each stop I reviewed the report, test results and commits before approving the next step. Every milestone was committed separately after its tests passed.
-3. **Verification beyond unit tests.** I asked for verification against real processes with real HTTP, not just pytest. That surfaced the per-address connect timeout and the dual-stack stall, both invisible in the in-process tests.
-4. **Independent AI review.** Agent 2, a separate Claude Code session, reviewed Agent 1's work three times: request handling and rate limiting, then load balancing, then the documentation. I read each set of findings and passed them to Agent 1 as a targeted list ("keep changes targeted, avoid rewrites"). Each finding was fixed with a regression test, or documented where a fix would be out of scope. The findings and their tests are listed above under "Review findings and regression tests".
-5. **Two sessions in parallel.** Agent 2 also implemented the auth and rate-limit follow-ups while Agent 1 built load balancing at the same time. I set explicit rules:
-   - Each agent owned specific files and must not edit the other's.
-   - No `git add .`: only explicit-path staging.
-   - Agent 1 added its own load-balancing test file instead of touching shared helpers.
-   - The combined test run waited until both agents had committed.
-
-   One existing supplied-config test relied on load-balancing order. Agent 1 flagged it instead of editing a file it didn't own. Agent 2's commit made that test independent of order.
-6. **Checking the AI's claims.** The agents were told to report what actually happened and to fix failures before moving on. Things that caught them out, and were corrected:
-   - a test that could never fail;
-   - a test whose comment claimed more than it checked, and another whose comment described the wrong failure pattern;
-   - stress tests described as proof of race freedom when they are only evidence;
-   - documentation that overstated slow-client protection;
-   - an expected status that turned out to be wrong because of standard-library behaviour (`//` collapsing).
-
-I can explain any line in the repository. The reasoning behind each choice is recorded in this file.
-
-## Next steps
-
-In rough priority order:
-
-1. **Health-aware balancing:** implement `health_check` (active probes) and passive failure counting, and have balancers skip unhealthy targets. Pair it with `retry` so a failed attempt goes to a different target. The `Balancer.choose()` interface leaves room for this.
-2. **Retry and circuit breaker** as middlewares wrapping `next_handler`. Retry should apply only to idempotent methods unless the config says otherwise, and retries should share the route's deadline. The breaker's state would belong to each route, the same way the limiter's does.
-3. **Request and response transforms** as middlewares. Response bodies are already buffered for this.
-4. **Defend against slow clients:** a total deadline for reading request headers and body, plus a cap on concurrent connections or a bounded worker pool. Today only per-read idle timeouts exist.
-5. **Cap the number of rate-limit buckets per limiter** (evicting the least recently used), so an attacker rotating through many source IPs can't grow memory within a single window.
-6. **An outer per-IP limit on auth failures** for routes with `per: global` limits, where auth runs before the shared bucket.
-7. **Trusted-proxy configuration** so `per: ip` can use the real client IP when the gateway sits behind a load balancer.
-8. **Upstream connection pooling with keep-alive.** Opening a TCP connection per request is the biggest latency cost.
-9. **Streaming bodies** for routes without transforms, so large responses aren't held in memory.
-10. **Graceful shutdown** that drains in-flight requests, plus structured access logs and metrics (latency per route, upstream error rates).
