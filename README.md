@@ -49,7 +49,7 @@ The tests are self-contained: they start their own mock upstreams and gateways o
 - [x] `strip_prefix`
 - [x] `global_timeout` and per-route `upstream.timeout` (504 on timeout, 502 if the upstream fails)
 - [x] `auth` (`api_key`): 401 for a missing or invalid key, and the key is not forwarded upstream
-- [ ] `global_rate_limit` / `rate_limit` (parsed, not enforced yet)
+- [x] `global_rate_limit` / `rate_limit`: `fixed_window` and `sliding_window`, `per: ip` and `per: global`. Over the limit returns 429 with `Retry-After`.
 - [ ] `upstream.targets` / `balance` (parsed; uses the first target)
 - [ ] `retry`, `circuit_breaker`, `request_transform`, `response_transform`, `health_check` (accepted and ignored)
 

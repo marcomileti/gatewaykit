@@ -25,6 +25,15 @@ CLIENT_IDLE_TIMEOUT_SECONDS = 60  # drop idle/slow clients so they can't pin thr
 _NO_BODY_STATUSES = frozenset({204, 304})
 
 
+def client_ip(address: str) -> str:
+    """Canonical client IP. On a dual-stack socket IPv4 peers appear as
+    ``::ffff:1.2.3.4``; unwrap them so rate-limit keys and X-Forwarded-For see
+    the same address regardless of how the gateway is bound."""
+    if address.startswith("::ffff:") and "." in address:
+        return address[len("::ffff:") :]
+    return address
+
+
 class BadRequest(Exception):
     def __init__(self, status: int, code: str, message: str):
         super().__init__(message)
@@ -112,7 +121,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             query=target.query,
             headers=list(self.headers.items()),
             body=self._read_body(),
-            client_ip=self.client_address[0],
+            client_ip=client_ip(self.client_address[0]),
             received_at=time.time(),
         )
 

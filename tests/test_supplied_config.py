@@ -4,6 +4,7 @@ Upstream ports are read from the config rather than hardcoded. The gateway
 itself binds an ephemeral port so tests don't collide with anything on 8080.
 """
 
+import time
 from pathlib import Path
 
 import pytest
@@ -93,6 +94,32 @@ def test_method_filtering(gateway):
 def test_unmatched_routes_404(gateway):
     assert send(gateway, "GET", "/api/unknown").status == 404
     assert send(gateway, "GET", "/").status == 404
+
+
+def test_users_sliding_window_limit_of_30(config, upstreams):
+    with running_gateway(config) as port:  # fresh gateway: fresh limiter state
+        statuses = [send(port, "GET", "/api/users").status for _ in range(33)]
+    assert statuses == [200] * 30 + [429] * 3
+
+
+def test_orders_fixed_window_limit_of_10(config, upstreams):
+    orders = next(r for r in config.routes if r.path == "/api/orders")
+    window = orders.rate_limit.window
+    # Fixed windows are aligned to multiples of the window on the monotonic clock.
+    # Start the burst well clear of a boundary so it can't straddle two windows.
+    if time.monotonic() % window > window - 2:
+        time.sleep(window - time.monotonic() % window + 0.05)
+    with running_gateway(config) as port:
+        statuses = [send(port, "GET", "/api/orders").status for _ in range(12)]
+        rejected = send(port, "GET", "/api/orders")
+    assert statuses == [200] * 10 + [429] * 2
+    assert 1 <= int(rejected.headers["Retry-After"]) <= window
+
+
+def test_products_uses_global_default_limit(config):
+    products = next(r for r in config.routes if r.path == "/api/products")
+    assert products.rate_limit is None
+    assert config.rate_limit_for(products).requests == 100
 
 
 def test_internal_requires_api_key(gateway, upstreams):

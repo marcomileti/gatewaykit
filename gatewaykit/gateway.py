@@ -11,6 +11,7 @@ import time
 
 from .config import GatewayConfig, RouteConfig
 from .middleware.auth import ApiKeyAuth
+from .middleware.ratelimit import RateLimit
 from .pipeline import Handler, Middleware, Request, Response, chain
 from .proxy import UpstreamProxy
 from .router import MethodNotAllowed, RouteNotFound, Router
@@ -61,13 +62,17 @@ def build_route_handler(route: RouteConfig, config: GatewayConfig) -> Handler:
     """Assemble the middleware chain for one route. Order matters: outermost first."""
     middlewares: list[Middleware] = []
 
+    # Rate limit first: every attempt counts, including ones with bad API keys,
+    # which also throttles key guessing. Each route gets its own limiter; routes
+    # without an override get their own instance of the global settings.
+    rate_limit = config.rate_limit_for(route)
+    if rate_limit is not None:
+        middlewares.append(RateLimit(rate_limit))
+
     if route.auth is not None:
         # Config validation only admits auth types implemented here, so no route
         # with auth configured can ever be served unauthenticated.
         middlewares.append(ApiKeyAuth(route.auth))
-
-    if config.rate_limit_for(route) is not None:
-        log.warning("route %s: rate limiting is not implemented yet; limits are not enforced", route.path)
 
     if len(route.upstream.targets) > 1:
         log.warning(

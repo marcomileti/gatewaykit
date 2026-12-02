@@ -57,7 +57,7 @@ socket ─► server.py ─► gateway.py ─────────► route p
 - **Connecting also counts against the deadline.** Python's `socket.create_connection` applies its timeout to *each* address a hostname resolves to, one after another. So `localhost` (which resolves to both `::1` and `127.0.0.1`) could take twice the route timeout. The proxy uses its own connect function that gives each address attempt only the time left. DNS lookup itself is still not time-limited, because the standard library offers no timeout for it. That is acceptable for the IP and `localhost` upstreams used here.
 - **Listening on IPv6 and IPv4 by default.** The gateway binds `::` with IPv4 also accepted, and falls back to `0.0.0.0` if IPv6 isn't available. With IPv4 only, a client that resolves `localhost` to `::1` first stalled for about 2 s per request on Windows. A live test measured it: every request was about 2 s slow until this changed.
 - **A known platform quirk:** on Windows, connecting to a port nobody is listening on takes about 2 s per address, because the OS retries after being refused. A plain `socket.connect()` shows the same delay. So a dead `localhost` upstream returns 502 after about 4 s on Windows, and immediately on Linux. The deadline fix above means this delay can never exceed the route's timeout.
-- **No locks are held around network calls.** Nothing in the proxy path uses shared mutable state, so slow upstreams only block their own threads (`test_slow_upstream_does_not_block_other_requests`). The rate limiter and balancer will follow the same rule: hold the lock only to update counters, never during I/O.
+- **No locks are held around network calls.** Nothing in the proxy path uses shared mutable state, so slow upstreams only block their own threads (`test_slow_upstream_does_not_block_other_requests`). The rate limiter follows the same rule (see "Rate limiting"), and the balancer will too.
 
 ## API key auth
 
@@ -67,6 +67,23 @@ socket ─► server.py ─► gateway.py ─────────► route p
 - **The header name comes from the config and is matched case-insensitively.** Values are case-sensitive and must match exactly; there's no trimming.
 - **Routing runs before auth,** so 404 and 405 come back before any key is checked. Those answers depend only on the public route table, so they reveal nothing about keys.
 - **No fallback is needed any more.** Config validation only accepts `type: api_key`, so an unknown auth type such as `jwt` fails at startup. A route that asks for authentication can therefore never be served without it.
+
+## Rate limiting
+
+- **Each route has its own limiter.** A route without a `rate_limit` gets its *own* limiter built from `global_rate_limit`; it does not share a bucket with other routes. "Applied to all routes" reads most naturally as "each route gets this limit". A single gateway-wide bucket would let traffic to one route use up the limit for every other route. A route's `rate_limit` replaces the global settings entirely (no field-by-field merging) and can be stricter or looser. With no global default and no override, the route is unlimited.
+- **Bucket keys:** `per: ip` uses the client's socket address. `X-Forwarded-For` is ignored because any client can set it to anything. `per: global` uses one shared key for the route. Behind a trusted load balancer you'd configure which proxies to trust and use the real client IP they report. That's left out because the schema has no way to express it.
+- **IPv4 clients are normalised.** On the dual-stack socket an IPv4 client appears as `::ffff:1.2.3.4`. The server converts it back to `1.2.3.4`, so per-IP limits and `X-Forwarded-For` see one consistent address. Without this, the same client would get different limits depending on how the gateway was started.
+- **Fixed window:** a counter for each key in windows lined up on the clock, `[k·W, (k+1)·W)`. It's cheap, but it allows up to 2× the limit in a short burst that straddles a boundary. A unit test documents this deliberately.
+- **Sliding window:** an exact log of the timestamps of accepted requests for each key. A request accepted at `t` stops counting at exactly `t + W`. There is no boundary burst, and rejected requests don't use up capacity. Memory is O(limit) for each active key, which is fine for typical gateway limits (tens to hundreds). For very large limits I'd switch to the sliding-window *counter* approximation (two counters per key).
+- **Thread safety:** each limiter has one lock, and `hit()` checks and records the request inside a single locked step. The lock covers only dictionary and deque operations. It is released before the middleware calls the rest of the pipeline, so no lock is ever held during an upstream call. Tests:
+  - A barrier releases 50 threads onto a limit of 10, ten rounds per strategy: exactly 10 get through every time.
+  - 100 threads across 5 keys: each key gets exactly its limit.
+  - 50 concurrent HTTP requests end to end: exactly 10 responses with 200, 40 with 429, and the mock upstream's counter shows exactly 10 requests reached it.
+- **One lock per limiter, not finer-grained locking.** The locked section is microseconds of dictionary work, so contention is negligible next to a network round trip. Per-key or striped locks would add complexity for no gain at this scale.
+- **Expired-bucket cleanup:** at most once per window, `hit()` removes buckets that no longer count: an old fixed window, or a sliding log whose newest entry has expired. Idle clients therefore can't build up without limit. The cost is O(buckets) once per window. The number of buckets within one window is not capped. Capping it to limit memory when an attacker rotates through many IPs is a "next step".
+- **Rejection:** 429 with `{"error": "rate_limited", "retry_after": N}` and a `Retry-After: N` header, where N is the seconds until a request would be accepted, rounded up, minimum 1. Accepted responses carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`.
+- **Rate limiting runs before auth**, so failed key guesses count against the limit, which slows down key guessing. The trade-off: a client with a valid key behind the same IP as a key-guesser can be throttled. 404 and 405 are decided before any route pipeline runs, so they never count.
+- **Tests use a fake clock** to check exact boundaries: the fixed window resets at exactly `k·W`, and a sliding entry expires at exactly `t + W`. Integration tests use 1-hour windows so a burst can never straddle a fixed-window boundary and make the test flaky. The test for the supplied `orders` route (10 s window) waits until the burst can't cross a boundary.
 
 ## Config handling
 
@@ -84,7 +101,7 @@ The whole supplied config must load, including features that aren't built yet. M
 | Section | Behaviour until built |
 |---|---|
 | `auth` | *(Now implemented.)* Until it was built, the route returned **503** `{"error": "feature_unavailable"}` so a protected upstream was never exposed without its check. |
-| `rate_limit` / `global_rate_limit` | Parsed and validated, but not enforced. |
+| `rate_limit` / `global_rate_limit` | *(Now implemented.)* Until it was built, limits were parsed and validated but not enforced. |
 | Multiple `targets` | All traffic goes to the first target. |
 | `retry`, `circuit_breaker`, `request_transform`, `response_transform`, `health_check` | Accepted as raw data and ignored. Requests are tried once and passed through unchanged. |
 
@@ -99,7 +116,7 @@ The whole supplied config must load, including features that aren't built yet. M
 | `global_timeout`, per-route `timeout` (total deadline) | Done |
 | 502/504 error mapping | Done |
 | `auth` (API key) | Done |
-| `rate_limit` / `global_rate_limit` | Parsed only. Next milestone. |
+| `rate_limit` / `global_rate_limit` (fixed and sliding window, `per: ip` and `per: global`) | Done |
 | Load balancing (`targets`, `balance`) | Parsed; all traffic goes to the first target |
 | `retry`, `circuit_breaker`, transforms, `health_check` | Accepted and ignored, with a startup warning |
 
@@ -111,11 +128,13 @@ Integration tests run over real sockets: a real gateway in front of real mock up
 - An alternative YAML file with different paths, ports, methods, timeouts and base paths.
 - The actual `python -m gatewaykit` entry point, started as a subprocess.
 
-Unit tests cover config parsing, the router, and path rewriting.
+Unit tests cover config parsing, the router, path rewriting, and the rate limiters (using a fake clock, plus thread-race tests).
 
 ## Next steps (beyond the planned milestones)
 
 - **Upstream connection pooling with keep-alive.** Opening a TCP connection per request is the biggest latency cost.
 - **Streaming bodies** for routes without transforms, so large responses aren't held in memory.
 - **Graceful shutdown** that drains in-flight requests.
+- **Cap the number of rate-limit buckets per limiter** (evicting the least recently used), so an attacker rotating through many source IPs can't grow memory within a single window.
+- **Trusted-proxy configuration** so `per: ip` can use the real client IP when the gateway sits behind a load balancer.
 - **Structured access logs and metrics** (latency per route, upstream error rates).
