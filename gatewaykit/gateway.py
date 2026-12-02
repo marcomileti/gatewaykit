@@ -10,6 +10,7 @@ import logging
 import time
 
 from .config import GatewayConfig, RouteConfig
+from .middleware.auth import ApiKeyAuth
 from .pipeline import Handler, Middleware, Request, Response, chain
 from .proxy import UpstreamProxy
 from .router import MethodNotAllowed, RouteNotFound, Router
@@ -61,9 +62,9 @@ def build_route_handler(route: RouteConfig, config: GatewayConfig) -> Handler:
     middlewares: list[Middleware] = []
 
     if route.auth is not None:
-        # Fail closed: never expose an upstream whose config demands auth we can't check.
-        log.warning("route %s: auth is not implemented yet; requests will be rejected with 503", route.path)
-        middlewares.append(_reject_unavailable("auth"))
+        # Config validation only admits auth types implemented here, so no route
+        # with auth configured can ever be served unauthenticated.
+        middlewares.append(ApiKeyAuth(route.auth))
 
     if config.rate_limit_for(route) is not None:
         log.warning("route %s: rate limiting is not implemented yet; limits are not enforced", route.path)
@@ -79,12 +80,3 @@ def build_route_handler(route: RouteConfig, config: GatewayConfig) -> Handler:
         log.warning("route %s: %r is not implemented; section ignored", route.path, section)
 
     return chain(middlewares, UpstreamProxy(route, timeout=config.timeout_for(route)))
-
-
-def _reject_unavailable(feature: str) -> Middleware:
-    def middleware(request: Request, next_handler: Handler) -> Response:
-        return Response.error(
-            503, "feature_unavailable", f"this route requires {feature}, which this gateway does not support yet"
-        )
-
-    return middleware

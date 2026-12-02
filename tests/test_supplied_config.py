@@ -95,9 +95,14 @@ def test_unmatched_routes_404(gateway):
     assert send(gateway, "GET", "/").status == 404
 
 
-def test_auth_route_fails_closed_until_auth_is_implemented(gateway, upstreams):
+def test_internal_requires_api_key(gateway, upstreams):
     before = upstreams[3006].request_count
-    res = send(gateway, "GET", "/api/internal", headers={"X-API-Key": "sk_live_abc123"})
-    assert res.status == 503
-    assert res.json()["error"] == "feature_unavailable"
+    assert send(gateway, "GET", "/api/internal").status == 401
+    assert send(gateway, "GET", "/api/internal", headers={"X-API-Key": "sk_live_nope"}).status == 401
     assert upstreams[3006].request_count == before  # never reached the protected upstream
+
+    for key in ("sk_live_abc123", "sk_live_def456"):
+        res = send(gateway, "GET", "/api/internal/report", headers={"X-API-Key": key})
+        assert res.status == 200
+        assert res.json()["upstream"] == "upstream-3006"
+        assert "X-API-Key" not in res.json()["headers"]

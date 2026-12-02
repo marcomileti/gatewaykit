@@ -48,7 +48,7 @@ The tests are self-contained: they start their own mock upstreams and gateways o
 - [x] Routing (longest matching prefix), 404, 405 with an `Allow` header
 - [x] `strip_prefix`
 - [x] `global_timeout` and per-route `upstream.timeout` (504 on timeout, 502 if the upstream fails)
-- [ ] `auth` (API key). Not built yet: routes that configure it fail closed with 503.
+- [x] `auth` (`api_key`): 401 for a missing or invalid key, and the key is not forwarded upstream
 - [ ] `global_rate_limit` / `rate_limit` (parsed, not enforced yet)
 - [ ] `upstream.targets` / `balance` (parsed; uses the first target)
 - [ ] `retry`, `circuit_breaker`, `request_transform`, `response_transform`, `health_check` (accepted and ignored)

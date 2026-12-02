@@ -59,6 +59,15 @@ socket ─► server.py ─► gateway.py ─────────► route p
 - **A known platform quirk:** on Windows, connecting to a port nobody is listening on takes about 2 s per address, because the OS retries after being refused. A plain `socket.connect()` shows the same delay. So a dead `localhost` upstream returns 502 after about 4 s on Windows, and immediately on Linux. The deadline fix above means this delay can never exceed the route's timeout.
 - **No locks are held around network calls.** Nothing in the proxy path uses shared mutable state, so slow upstreams only block their own threads (`test_slow_upstream_does_not_block_other_requests`). The rate limiter and balancer will follow the same rule: hold the lock only to update counters, never during I/O.
 
+## API key auth
+
+- **A missing key and a wrong key both return 401** `{"error": "unauthorized"}`. I used 401 rather than 403 because the client hasn't authenticated at all. The two cases share a status code so the response doesn't reveal whether a given key exists, though the messages differ to help legitimate callers debug.
+- **Keys are compared in constant time.** `hmac.compare_digest` is run against *every* configured key with no early exit, so response timing reveals neither a partial match nor which key matched.
+- **The key header is removed before forwarding.** Upstreams never see client credentials, so a leaky upstream log can't expose them.
+- **The header name comes from the config and is matched case-insensitively.** Values are case-sensitive and must match exactly; there's no trimming.
+- **Routing runs before auth,** so 404 and 405 come back before any key is checked. Those answers depend only on the public route table, so they reveal nothing about keys.
+- **No fallback is needed any more.** Config validation only accepts `type: api_key`, so an unknown auth type such as `jwt` fails at startup. A route that asks for authentication can therefore never be served without it.
+
 ## Config handling
 
 - The YAML is parsed into frozen dataclasses once, at startup. A malformed config stops the gateway with exit code 2 and a message naming the exact field, for example `routes[1].upstream.timeout: invalid duration '5x'`. It fails at startup rather than on the first request.
@@ -74,7 +83,7 @@ The whole supplied config must load, including features that aren't built yet. M
 
 | Section | Behaviour until built |
 |---|---|
-| `auth` | Parsed and validated. The route returns **503** `{"error": "feature_unavailable"}` so a protected upstream is never exposed without its check. |
+| `auth` | *(Now implemented.)* Until it was built, the route returned **503** `{"error": "feature_unavailable"}` so a protected upstream was never exposed without its check. |
 | `rate_limit` / `global_rate_limit` | Parsed and validated, but not enforced. |
 | Multiple `targets` | All traffic goes to the first target. |
 | `retry`, `circuit_breaker`, `request_transform`, `response_transform`, `health_check` | Accepted as raw data and ignored. Requests are tried once and passed through unchanged. |
@@ -89,7 +98,7 @@ The whole supplied config must load, including features that aren't built yet. M
 | `strip_prefix` | Done |
 | `global_timeout`, per-route `timeout` (total deadline) | Done |
 | 502/504 error mapping | Done |
-| `auth` (API key) | Fails closed with 503. Next milestone. |
+| `auth` (API key) | Done |
 | `rate_limit` / `global_rate_limit` | Parsed only. Next milestone. |
 | Load balancing (`targets`, `balance`) | Parsed; all traffic goes to the first target |
 | `retry`, `circuit_breaker`, transforms, `health_check` | Accepted and ignored, with a startup warning |
