@@ -31,6 +31,7 @@ from ..pipeline import Handler, Request, Response
 
 Clock = Callable[[], float]
 GLOBAL_KEY = "*"
+_RATE_LIMIT_HEADER_PREFIX = "x-ratelimit-"
 
 
 @dataclass(frozen=True)
@@ -159,5 +160,10 @@ class RateLimit:
             )
 
         response = next_handler(request)
+        # The gateway's limit is the one the client is subject to. Drop the whole
+        # X-RateLimit-* family an upstream may have sent (any case, including ones
+        # we don't set, such as X-RateLimit-Reset) so the client never sees two
+        # conflicting values or a mix of the upstream's limit and ours.
+        response.headers = [(k, v) for k, v in response.headers if not k.lower().startswith(_RATE_LIMIT_HEADER_PREFIX)]
         response.headers.extend(limit_headers)
         return response

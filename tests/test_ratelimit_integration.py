@@ -6,6 +6,7 @@ can't roll over mid-burst and make the test flaky.
 
 import http.client
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -21,20 +22,49 @@ def upstream():
 
 
 def fire_concurrently(port, path, n, headers=None):
+    """Send n GETs released together by a barrier; return all n statuses.
+
+    An exception in a worker thread is otherwise only printed, so a failed
+    request would simply be missing from the results and an assertion such as
+    ``set(statuses) == {200}`` could still pass. Worker errors are collected
+    and re-raised here, and the result count is checked.
+    """
     barrier = threading.Barrier(n)
-    statuses, lock = [], threading.Lock()
+    statuses, errors, lock = [], [], threading.Lock()
+
+    def record_error(exc):
+        with lock:
+            errors.append(exc)
 
     def worker():
-        barrier.wait()
-        status = send(port, "GET", path, headers=headers, timeout=30).status
-        with lock:
-            statuses.append(status)
+        try:
+            barrier.wait(timeout=30)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the calling thread
+            record_error(exc)
+            # Release the others rather than leave them waiting for a thread that died.
+            # Only here: aborting after the barrier has tripped would also break
+            # threads that were released but have not yet returned from wait().
+            barrier.abort()
+            return
+        try:
+            status = send(port, "GET", path, headers=headers, timeout=30).status
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the calling thread
+            record_error(exc)
+        else:
+            with lock:
+                statuses.append(status)
 
     threads = [threading.Thread(target=worker) for _ in range(n)]
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(timeout=60)
+    assert not any(t.is_alive() for t in threads), "a request worker did not finish"
+    if errors:
+        # Prefer a real failure over the BrokenBarrierError it causes in the other workers.
+        first = next((e for e in errors if not isinstance(e, threading.BrokenBarrierError)), errors[0])
+        raise AssertionError(f"{len(errors)} of {n} concurrent requests failed: {first!r}") from first
+    assert len(statuses) == n, f"expected {n} results, got {len(statuses)}"
     return statuses
 
 
@@ -212,3 +242,112 @@ def test_ipv4_and_ipv6_clients_get_separate_budgets(upstream):
     finally:
         server.shutdown()
         server.server_close()
+
+
+# --- concurrency helper -----------------------------------------------------------
+
+
+def test_fire_concurrently_reports_failed_workers(monkeypatch):
+    # Regression: worker exceptions used to vanish, so a burst where most requests
+    # crashed could still satisfy set(statuses) == {200}.
+    real_send, calls, lock = send, [], threading.Lock()
+
+    def flaky_send(*args, **kwargs):
+        with lock:
+            calls.append(None)
+            nth = len(calls)
+        if nth % 2 == 0:
+            raise ConnectionResetError("simulated failure")
+        return real_send(*args, **kwargs)
+
+    config = {"routes": [{"path": "/free", "methods": ["GET"], "upstream": {"url": "http://127.0.0.1:9"}}]}
+    with running_gateway(config) as port:
+        monkeypatch.setitem(globals(), "send", flaky_send)
+        with pytest.raises(AssertionError, match=r"5 of 10 concurrent requests failed: ConnectionResetError"):
+            fire_concurrently(port, "/health", 10)
+
+
+# --- header handling ----------------------------------------------------------------
+
+
+class _RateLimitedUpstreamHandler(BaseHTTPRequestHandler):
+    """An upstream that sends its own rate-limit headers, in assorted cases."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):  # noqa: N802 - stdlib name
+        body = b"{}"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("x-ratelimit-limit", "5000")
+        self.send_header("X-RATELIMIT-REMAINING", "4999")
+        self.send_header("X-RateLimit-Reset", "1700000000")
+        self.send_header("X-Upstream-Other", "kept")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002 - stdlib signature
+        pass
+
+
+@pytest.fixture
+def rate_limited_upstream():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RateLimitedUpstreamHandler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
+def test_upstream_rate_limit_headers_are_replaced_not_duplicated(rate_limited_upstream):
+    config = {
+        "routes": [
+            {
+                "path": "/x",
+                "methods": ["GET"],
+                "upstream": {"url": rate_limited_upstream},
+                "rate_limit": {"requests": 3, "window": "1h", "strategy": "fixed_window", "per": "ip"},
+            }
+        ]
+    }
+    with running_gateway(config) as port:
+        res = send(port, "GET", "/x")
+    assert res.status == 200
+    names = [k.lower() for k in res.headers.keys()]
+    assert names.count("x-ratelimit-limit") == 1
+    assert names.count("x-ratelimit-remaining") == 1
+    assert res.headers["X-RateLimit-Limit"] == "3"
+    assert res.headers["X-RateLimit-Remaining"] == "2"
+    # The upstream's reset time belongs to its limit, not ours, so it is dropped too.
+    assert "x-ratelimit-reset" not in names
+    assert res.headers["X-Upstream-Other"] == "kept"
+
+
+# --- configuration inheritance ------------------------------------------------------
+
+
+def test_inherited_global_limit_follows_the_per_global_auth_ordering(upstream):
+    # A route with auth and no rate_limit inherits global_rate_limit. When that
+    # default is per: global, auth must still run first, so bad keys can't drain it.
+    config = {
+        "gateway": {"global_rate_limit": {"requests": 2, "window": "1h", "strategy": "fixed_window", "per": "global"}},
+        "routes": [
+            {
+                "path": "/secure",
+                "methods": ["GET"],
+                "upstream": {"url": upstream.url},
+                "auth": {"type": "api_key", "header": "X-API-Key", "keys": ["good"]},
+            },
+            {"path": "/open", "methods": ["GET"], "upstream": {"url": upstream.url}},
+        ],
+    }
+    with running_gateway(config) as port:
+        bad = [send(port, "GET", "/secure", headers={"X-API-Key": "bad"}).status for _ in range(5)]
+        good = [send(port, "GET", "/secure", headers={"X-API-Key": "good"}).status for _ in range(3)]
+        # /open has its own instance of the global default, unaffected by /secure.
+        open_ = [send(port, "GET", "/open").status for _ in range(3)]
+    assert bad == [401] * 5
+    assert good == [200, 200, 429]
+    assert open_ == [200, 200, 429]

@@ -1,7 +1,13 @@
 """API key authentication, end to end. Rejected requests must never reach the upstream."""
 
+import http.client
+import json
+
 import pytest
 
+from gatewaykit.config import AuthConfig
+from gatewaykit.middleware.auth import ApiKeyAuth
+from gatewaykit.pipeline import Request, Response
 from mock_upstream import start_mock_upstream
 from tests.conftest import running_gateway, send
 
@@ -48,6 +54,8 @@ def test_rejected_requests_get_401_and_never_reach_upstream(gateway, upstream, h
     res = send(gateway, "GET", "/secure/data", headers=headers)
     assert res.status == 401
     assert res.json() == {"error": "unauthorized", "message": message}
+    # RFC 9110 requires a challenge on every 401; it names the configured header.
+    assert res.headers.get_all("WWW-Authenticate") == ['ApiKey header="X-Custom-Key"']
     assert upstream.request_count == before
 
 
@@ -70,7 +78,38 @@ def test_api_key_is_not_forwarded_upstream(gateway):
 
 
 def test_routes_without_auth_are_unaffected(gateway):
-    assert send(gateway, "GET", "/open").status == 200
+    res = send(gateway, "GET", "/open")
+    assert res.status == 200
+    assert "WWW-Authenticate" not in res.headers
+
+
+def test_successful_requests_carry_no_challenge(gateway):
+    res = send(gateway, "GET", "/secure", headers={"X-Custom-Key": "key-one"})
+    assert res.status == 200
+    assert "WWW-Authenticate" not in res.headers
+
+
+def test_duplicate_key_headers_are_all_stripped(gateway, upstream):
+    # http.client can't send a repeated header via a dict, so build the request by hand.
+    conn = http.client.HTTPConnection("127.0.0.1", gateway, timeout=10)
+    try:
+        conn.putrequest("GET", "/secure")
+        conn.putheader("X-Custom-Key", "key-one")
+        conn.putheader("x-custom-key", "something-else")
+        conn.endheaders()
+        res = conn.getresponse()
+        echo = json.loads(res.read())
+    finally:
+        conn.close()
+    assert res.status == 200  # the first value decides
+    assert "x-custom-key" not in {k.lower() for k in echo["headers"]}
+
+
+def test_challenge_quotes_the_header_name():
+    auth = ApiKeyAuth(AuthConfig(type="api_key", header='Odd"Name\\', keys=frozenset({"k"})))
+    res = auth(Request("GET", "/", "", [], b"", "10.0.0.1", 0.0), lambda r: Response(200))
+    assert res.status == 401
+    assert dict(res.headers)["WWW-Authenticate"] == 'ApiKey header="Odd\\"Name\\\\"'
 
 
 def test_method_and_routing_checks_come_before_auth(gateway):

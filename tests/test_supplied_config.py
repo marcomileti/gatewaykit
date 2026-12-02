@@ -68,10 +68,15 @@ def test_orders_accepts_put(gateway):
     assert res.json()["body"] == '{"qty": 2}'
 
 
-def test_products_strips_prefix(gateway):
+def test_products_strips_prefix(config, gateway):
     echo = send(gateway, "GET", "/api/products/123").json()
     assert echo["path"] == "/123"
-    assert echo["upstream"] == "upstream-3003"  # first target until load balancing lands
+    # /api/products is load-balanced, and this module shares one gateway (and its
+    # balancer position) across tests, so which target answers depends on what ran
+    # before. Only require one of the route's own targets; the 3:1 weighting is
+    # covered by test_load_balancing.py.
+    products = next(r for r in config.routes if r.path == "/api/products")
+    assert echo["upstream"] in {f"upstream-{t.port}" for t in products.upstream.targets}
 
 
 def test_legacy_strips_prefix(gateway):
@@ -132,4 +137,5 @@ def test_internal_requires_api_key(gateway, upstreams):
         res = send(gateway, "GET", "/api/internal/report", headers={"X-API-Key": key})
         assert res.status == 200
         assert res.json()["upstream"] == "upstream-3006"
-        assert "X-API-Key" not in res.json()["headers"]
+        # Case-insensitive: a regression forwarding the key as "x-api-key" must still fail.
+        assert "x-api-key" not in {name.lower() for name in res.json()["headers"]}

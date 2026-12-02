@@ -257,6 +257,41 @@ def test_retry_after_is_at_least_one_second():
     assert dict(mw(make_request(), CountingHandler()).headers)["Retry-After"] == "1"
 
 
+def test_upstream_rate_limit_headers_are_replaced_case_insensitively():
+    mw = RateLimit(RateLimitConfig(5, 60.0, "fixed_window", "ip"), FakeClock())
+
+    def upstream(request):
+        return Response(
+            200,
+            [
+                ("x-ratelimit-limit", "1000"),
+                ("X-RATELIMIT-REMAINING", "999"),
+                ("X-RateLimit-Reset", "60"),
+                ("Set-Cookie", "a=1"),
+                ("Set-Cookie", "b=2"),
+            ],
+            b"ok",
+        )
+
+    res = mw(make_request(), upstream)
+    assert [(k, v) for k, v in res.headers if k.lower().startswith("x-ratelimit-")] == [
+        ("X-RateLimit-Limit", "5"),
+        ("X-RateLimit-Remaining", "4"),
+    ]
+    # Unrelated headers, including duplicates, are untouched and keep their order.
+    assert [(k, v) for k, v in res.headers if k == "Set-Cookie"] == [("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]
+
+
+def test_rejection_headers_are_the_gateways_own():
+    mw = RateLimit(RateLimitConfig(1, 60.0, "fixed_window", "ip"), FakeClock(1000.0))
+    handler = CountingHandler()
+    mw(make_request(), handler)
+    res = mw(make_request(), handler)
+    assert res.status == 429
+    names = [k.lower() for k, _ in res.headers]
+    assert names.count("x-ratelimit-limit") == names.count("x-ratelimit-remaining") == names.count("retry-after") == 1
+
+
 def test_per_ip_gives_each_client_its_own_budget():
     mw = RateLimit(RateLimitConfig(1, 60.0, "fixed_window", "ip"), FakeClock())
     handler = CountingHandler()
