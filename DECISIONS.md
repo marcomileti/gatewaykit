@@ -1,6 +1,6 @@
 # DECISIONS
 
-What I built, in what order, why, and what I left out. I kept this updated at each milestone. The commit history follows the same order.
+Hello, Podium team! This file contains what I built, in what order, why, and what I left out. I kept this updated at each milestone. The commit history follows the same order.
 
 ## Prioritisation
 
@@ -60,7 +60,7 @@ socket ─► server.py ─► gateway.py ─────────► route p
   - The upstream's own 4xx or 5xx responses pass through unchanged, because the client should see the upstream's actual error.
   - Every failure is logged with the upstream, method and path.
 - **Connecting also counts against the deadline** (found by live testing). Python's `socket.create_connection` applies its timeout to *each* address a hostname resolves to, one after another. So `localhost` (which resolves to both `::1` and `127.0.0.1`) could take twice the route timeout. The proxy uses its own connect function that gives each address attempt only the time left. DNS lookup itself is still not time-limited, because the standard library offers no timeout for it. That is acceptable for the IP and `localhost` upstreams used here.
-- **Listening on IPv6 and IPv4 by default** (found by live testing). The gateway binds `::` with IPv4 also accepted, and falls back to `0.0.0.0` if IPv6 isn't available. With IPv4 only, a client that resolves `localhost` to `::1` first stalled for about 2 s per request on Windows. A live test measured this before the fix: every request was about 2 s slow.
+- **Listening on IPv6 and IPv4 by default** (found by live testing). The gateway binds `::` with IPv4 also accepted, and falls back to `0.0.0.0` if IPv6 isn't available. The mock upstream's `host="::"` option behaves the same way (`tests/test_mock_upstream.py`), except that a port already in use is reported, never retried on IPv4. With IPv4 only, a client that resolves `localhost` to `::1` first stalled for about 2 s per request on Windows. A live test measured this before the fix: every request was about 2 s slow.
 - **A known platform quirk:** on Windows, connecting to a port nobody is listening on takes about 2 s per address, because the OS retries after being refused. A plain `socket.connect()` shows the same delay. So a dead `localhost` upstream returns 502 after about 4 s on Windows, and immediately on Linux. The deadline fix above means this delay can never exceed the route's timeout.
 - **Slow upstreams don't block other requests.** The proxy path has no shared mutable state apart from the balancer's brief `choose()`, so a slow upstream only occupies its own thread (`test_slow_upstream_does_not_block_other_requests`).
 
@@ -116,7 +116,11 @@ socket ─► server.py ─► gateway.py ─────────► route p
 
 These details are the server-side fixes from the review (see "Review findings and regression tests"). The tests are in `tests/test_request_hardening.py`.
 
-- **Chunk sizes must be strictly hex digits.** Python's `int(x, 16)` accepts `-5`, `+5`, `0x5` and `5_0`. A negative size made `rfile.read(-5)` read until the connection closed, so one request could pin a server thread. Chunk sizes must now be 1–16 hex digits, optionally followed by `;extensions`. Anything else gets 400.
+- **Chunk sizes must be strictly hex digits.** Python's `int(x, 16)` accepts `-1`, `-5`, `+5`, `0x5` and `5_0`. Negative sizes went wrong in two ways:
+  - A chunk size of `-1` made `rfile.read(-1)` read until the client closed the connection, so one request could pin a server thread.
+  - Any other negative size, such as `-5`, made `read()` raise `ValueError` ("read length must be non-negative or -1"). The connection was dropped with no HTTP response and the error went to the server's error handler.
+
+  Chunk sizes must now be 1–16 hex digits, optionally followed by `;extensions`. Anything else gets 400.
 - **Framing headers must be single and well-formed.** If the gateway and an upstream could disagree on where a body ends, that is a request-smuggling risk. The server rejects all of these with 400:
   - more than one `Content-Length` header, even with equal values;
   - more than one `Transfer-Encoding` header;
@@ -142,7 +146,7 @@ These details are the server-side fixes from the review (see "Review findings an
 
 ## Review findings and regression tests
 
-Three things found problems the unit tests had missed. I fixed each one with a regression test rather than just documenting it.
+Problems the unit tests had missed came from live testing and two independent reviews. The five groups below are in the order the work happened. Each finding was fixed with a regression test, or documented where noted.
 
 **1. Live testing against real processes** (gateway and mocks as separate processes, real HTTP, an upstream killed partway through):
 
@@ -152,11 +156,11 @@ Three things found problems the unit tests had missed. I fixed each one with a r
 | IPv4-only listener: about 2 s stall per request for clients resolving `localhost` to `::1` | Dual-stack listener, falling back to IPv4 | `test_default_bind_accepts_ipv4_and_ipv6` |
 | After that change, IPv4 clients appeared as `::ffff:a.b.c.d`, splitting per-IP limits | Convert back to plain IPv4 | `test_client_ip_unwraps_ipv4_mapped_addresses`, `test_ipv4_and_ipv6_clients_get_separate_budgets` |
 
-**2. Independent AI review of request handling and rate limiting** (by Agent 2, a second AI agent acting as independent reviewer, separate from Agent 1, which implemented the code):
+**2. Independent AI review of request handling and rate limiting** (by Agent 2, a separate Claude Code session acting as independent reviewer, distinct from Agent 1, the session that implemented the code):
 
 | # | Finding | Fix | Regression test |
 |---|---|---|---|
-| 1 | Negative or malformed chunk sizes accepted; `-5` blocked a thread | Strict 1–16 hex-digit chunk sizes | `test_malformed_chunk_sizes_rejected_quickly` (8 cases) |
+| 1 | Negative or malformed chunk sizes accepted. `-1` pinned a thread until the client disconnected; other negatives raised `ValueError` and dropped the connection with no response. | Strict 1–16 hex-digit chunk sizes | `test_malformed_chunk_sizes_rejected_quickly` (9 cases, including `-1` and `-5`) |
 | 2 | Encoded or ambiguous paths could reach a protected upstream through an open route | `normalize_path` before routing; strict request-target parsing | `test_ambiguous_paths_cannot_reach_protected_upstream` (16 cases), `test_parse_request_target_does_not_treat_double_slash_as_host` |
 | 3 | Duplicate or malformed framing headers accepted | Single headers only; plain-digit `Content-Length` | `test_ambiguous_framing_rejected` (10 cases) |
 | 4 | Rate-limiter clock read outside the lock (a stale read could reset a fixed window) | Clock read under the lock | `test_clock_is_read_under_the_lock` |
@@ -229,7 +233,7 @@ The whole supplied config must load, including features that aren't built. My ru
 
 ## Testing approach
 
-One command, `python -m pytest`, runs **285 tests in about 20 s, with none skipped**. The tests need nothing outside the repo.
+One command, `python -m pytest`, runs the whole suite: 289 tests in about 22 s. The tests need nothing outside the repo. **None were skipped on the development machine** (Windows 11, CPython 3.12). On other machines a few tests can skip, always with a reason: the supplied-config tests if ports 3001–3006 are busy, and IPv6 tests on hosts without IPv6 or dual-stack sockets.
 
 - **Integration tests over real sockets:** a real gateway in front of real mock upstreams (`mock_upstream.py`). The mocks echo requests and provide slow, slow-drip, chunked, dropped-connection and fixed-status endpoints, plus a request counter used to prove that rejected requests never reach the upstream.
 - **Three kinds of config:**
@@ -240,17 +244,23 @@ One command, `python -m pytest`, runs **285 tests in about 20 s, with none skipp
 - **Raw-socket tests** send malformed HTTP that `http.client` would refuse to send.
 - **Unit tests** cover config parsing, the router, path rewriting, the rate limiters (fake clock, clock read under the lock, thread races) and the balancers (exact pick sequences, deterministic lock-held checks, concurrent selection).
 - **Concurrency tests are supporting evidence, not proof.** Exact totals under 50 threads are what correct locking predicts, but scheduling can hide a race. So each lock-protected component also has a deterministic test that checks its state is only touched under the lock (`test_clock_is_read_under_the_lock`, the balancer lock tests).
+- **Python versions:** tested on CPython 3.12 (Windows 11). Expected to work on 3.10 or newer, because the code uses `from __future__ import annotations` and no APIs newer than 3.10. That hasn't been tested on 3.10, 3.11, Linux or macOS.
 - **Avoiding flaky tests:** windows are long wherever exact counts are asserted. The concurrency and hardening tests were rerun several times during development, and the full suite three times after the two agents' work was combined, with identical results.
 
 ## How I used AI tools
 
-I used Claude Code throughout, as an implementer working under close direction rather than an autonomous author.
+I used Claude Code throughout, in two separate sessions, with me directing and approving all the work:
+
+- **Agent 1**, the implementing session, wrote the gateway, the tests and these documents.
+- **Agent 2**, a separate Claude Code session, acted as the independent reviewer. It also implemented one round of auth and rate-limit follow-ups.
+
+Neither session acted on its own authority. I set the scope and constraints of each step, passed review findings between sessions, approved each milestone before work moved on, and decided when to commit.
 
 1. **Plan before code.** The first prompt asked for an architecture, an implementation order, assumptions and a testing strategy, with no code ("Do not implement yet"). Implementation started only after I approved the plan, with extra requirements added at that point.
 2. **Gated milestones.** Each instruction named the milestone, constraints (no proxy libraries, nothing hardcoded from the example config, locks never held during I/O), and a **stop point**: "stop after X and report". At each stop I reviewed the report, test results and commits before approving the next step. Every milestone was committed separately after its tests passed.
 3. **Verification beyond unit tests.** I asked for verification against real processes with real HTTP, not just pytest. That surfaced the per-address connect timeout and the dual-stack stall, both invisible in the in-process tests.
-4. **Independent AI review.** A second AI agent (Agent 2) acted as an independent reviewer of the implementing agent's (Agent 1's) work. It reviewed twice: first request handling and rate limiting, then load balancing. I passed its findings to Agent 1 as a targeted list ("keep changes targeted, avoid rewrites"). Each finding was fixed with a regression test, or documented where a fix would be out of scope. The findings and their tests are listed above under "Review findings and regression tests".
-5. **Two agents in parallel.** Agent 2 also implemented the auth and rate-limit follow-ups while Agent 1 built load balancing at the same time, with explicit rules:
+4. **Independent AI review.** Agent 2, a separate Claude Code session, reviewed Agent 1's work three times: request handling and rate limiting, then load balancing, then the documentation. I read each set of findings and passed them to Agent 1 as a targeted list ("keep changes targeted, avoid rewrites"). Each finding was fixed with a regression test, or documented where a fix would be out of scope. The findings and their tests are listed above under "Review findings and regression tests".
+5. **Two sessions in parallel.** Agent 2 also implemented the auth and rate-limit follow-ups while Agent 1 built load balancing at the same time. I set explicit rules:
    - Each agent owned specific files and must not edit the other's.
    - No `git add .`: only explicit-path staging.
    - Agent 1 added its own load-balancing test file instead of touching shared helpers.

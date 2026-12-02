@@ -21,6 +21,7 @@ served it. Run standalone:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import socket
 import sys
@@ -158,6 +159,20 @@ class MockUpstreamHandler(BaseHTTPRequestHandler):
 
 
 def start_mock_upstream(port: int = 0, name: str | None = None, host: str = "127.0.0.1") -> MockUpstreamServer:
+    """Start a mock in a background thread.
+
+    host="::" means "all interfaces, dual-stack", the same as the gateway's default
+    bind: if IPv6 is unavailable it falls back to IPv4 ("0.0.0.0"). A port that is
+    already in use is not a reason to fall back, so that error is raised as-is.
+    """
+    if host == "::":
+        if socket.has_ipv6:
+            try:
+                return MockUpstreamServer("::", port, name).start()
+            except OSError as exc:
+                if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None)):
+                    raise
+        host = "0.0.0.0"
     return MockUpstreamServer(host, port, name).start()
 
 

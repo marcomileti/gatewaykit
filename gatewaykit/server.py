@@ -222,8 +222,9 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         while True:
             line = self.rfile.readline(1024)
             # chunk-size = 1*HEXDIG, optionally followed by ";extensions". Anything
-            # else (sign, "0x", "_", empty) is rejected: a negative size would make
-            # rfile.read() block until the client closes the connection.
+            # else (sign, "0x", "_", empty) is rejected. Python's int(x, 16) accepts
+            # "-1", and rfile.read(-1) reads until the client closes the connection,
+            # pinning this thread; other negatives make read() raise ValueError.
             size_field = line.split(b";", 1)[0].rstrip(b"\r\n \t").decode("ascii", errors="replace")
             if not _HEX_DIGITS.fullmatch(size_field):
                 raise BadRequest(400, "bad_request", "malformed chunk size")

@@ -66,12 +66,14 @@ def gateway(upstreams):
 # --- 1. chunk sizes -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("size", [b"-5", b"+5", b"0x5", b"5_0", b" 5", b"", b"zz", b"1" * 17])
+@pytest.mark.parametrize("size", [b"-1", b"-5", b"+5", b"0x5", b"5_0", b" 5", b"", b"zz", b"1" * 17])
 def test_malformed_chunk_sizes_rejected_quickly(gateway, size):
     started = time.monotonic()
     status = raw_status(gateway, post("Transfer-Encoding: chunked\r\n", size + b"\r\nhello\r\n0\r\n\r\n"))
     assert status.startswith("HTTP/1.1 400"), status
-    assert time.monotonic() - started < 2  # a negative size used to block until the client hung up
+    # Before the fix, "-1" made rfile.read(-1) block until the client hung up, and
+    # other negatives raised ValueError and dropped the connection without a response.
+    assert time.monotonic() - started < 2
 
 
 @pytest.mark.parametrize("size_line", [b"5", b"5;ext=1", b"5 ", b"05"])
