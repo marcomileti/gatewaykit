@@ -45,7 +45,7 @@ curl -X POST localhost:8080/api/products                    # 405, Allow: GET
 ## Tests
 
 ```bash
-python -m pytest          # 276 tests, about 20 s
+python -m pytest          # 285 tests, about 20 s
 python -m pytest -o addopts="" -v   # list each test (pytest.ini sets -q)
 ```
 
@@ -72,16 +72,21 @@ The tests need nothing outside the repo. They start real mock upstreams and real
   - over the limit: 429 with `Retry-After`
   - `X-RateLimit-Limit` / `X-RateLimit-Remaining` on accepted responses
 - [x] `upstream.targets` / `balance`:
-  - `round_robin` (weights ignored)
+  - `round_robin` (weights ignored; a startup warning is logged if weights other than 1 are set)
   - `weighted_round_robin` (smooth, nginx-style: 3:1 gives A A B A)
   - each route keeps its own rotation
+  - requests rejected by auth or rate limiting don't take a turn
 - [ ] `retry`, `circuit_breaker`, `request_transform`, `response_transform`, `health_check`: not implemented. Accepted and ignored, with a warning at startup.
 
 Error responses are JSON: `{"error": "<code>", "message": "..."}`.
 
 ## Known limitations
 
-- **Dead load-balancing targets still get their turn** and return 502, because health checks and retry aren't implemented.
+- **Unhealthy load-balancing targets still get their turns,** because health checks and retry aren't implemented. Each of those requests fails:
+  - an unreachable target returns **502**;
+  - a target that accepts the connection but hangs returns **504** after the route's full timeout.
+
+  The share of requests that fail matches the target's weight. With the supplied config, a dead `:3003` (weight 3 of 4) fails 75% of `/api/products` requests.
 - **Slow clients:** the client socket timeout (60 s) applies to each read, not to the whole request. There is no cap on concurrent connections, so it doesn't protect against slow-client ("slowloris") attacks. Run behind a hardened edge proxy in production.
 - **Per-IP limits use the socket address.** `X-Forwarded-For` is not trusted.
 - **Response bodies are buffered, not streamed** (capped at 50 MiB). Request bodies are capped at 10 MiB.

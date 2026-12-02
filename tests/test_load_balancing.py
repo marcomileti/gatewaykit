@@ -24,6 +24,39 @@ def picks(balancer, n: int) -> list[str]:
     return [balancer.choose().host for _ in range(n)]
 
 
+def run_concurrently(fn, n: int, timeout: float = 60) -> list:
+    """Call fn(i) for i in range(n) on n threads released together by a barrier.
+
+    Returns every result in index order. Any worker exception is re-raised here,
+    and a worker that never finishes fails the test, so a crashed request can't
+    silently go missing from the results.
+    """
+    barrier = threading.Barrier(n)
+    missing = object()
+    results = [missing] * n
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+
+    def worker(i):
+        try:
+            barrier.wait(timeout=timeout)
+            results[i] = fn(i)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the main thread
+            with errors_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout)
+    assert not any(t.is_alive() for t in threads), "a worker did not finish"
+    if errors:
+        raise errors[0]
+    assert missing not in results, "a worker finished without a result"
+    return results
+
+
 # --- selection order and distribution (unit) ------------------------------------------
 
 
@@ -85,7 +118,80 @@ def test_make_balancer_selects_strategy(targets, balance, expected):
     assert isinstance(make_balancer(upstream), expected)
 
 
+# --- lock discipline (deterministic) --------------------------------------------------
+#
+# These check the actual rule directly: every read and write of a balancer's
+# mutable state happens while its lock is held. They don't depend on thread
+# timing, unlike the concurrent distribution tests below.
+
+
+class GuardedList(list):
+    """A list that fails the test if it is read or written without `lock` held."""
+
+    def __init__(self, items, lock):
+        super().__init__(items)
+        self._lock = lock
+
+    def __getitem__(self, index):
+        assert self._lock.locked(), "balancer state read without holding the lock"
+        return super().__getitem__(index)
+
+    def __setitem__(self, index, value):
+        assert self._lock.locked(), "balancer state written without holding the lock"
+        super().__setitem__(index, value)
+
+
+class CheckedRoundRobin(RoundRobin):
+    """RoundRobin whose rotation index asserts the lock is held on every access."""
+
+    @property
+    def _next(self):
+        assert self._lock.locked(), "rotation index read without holding the lock"
+        return self.__dict__["_next_value"]
+
+    @_next.setter
+    def _next(self, value):
+        if "_lock" in self.__dict__:  # __init__ assigns the index before creating the lock
+            assert self._lock.locked(), "rotation index written without holding the lock"
+        self.__dict__["_next_value"] = value
+
+
+def test_round_robin_reads_and_writes_rotation_only_under_lock():
+    balancer = CheckedRoundRobin([target("a"), target("b"), target("c")])
+    assert picks(balancer, 6) == ["a", "b", "c"] * 2  # every access passed the lock check
+    assert not balancer._lock.locked()  # and the lock is released before choose() returns
+
+
+def test_smooth_weighted_reads_and_writes_scores_only_under_lock():
+    balancer = SmoothWeightedRoundRobin([target("a", 3), target("b", 1)])
+    balancer._scores = GuardedList(balancer._scores, balancer._lock)
+    assert picks(balancer, 8) == ["a", "a", "b", "a"] * 2
+    assert not balancer._lock.locked()
+
+
+# Sanity checks on the guards themselves: touching state outside the lock must
+# fail, otherwise the two tests above would pass vacuously.
+
+
+def test_round_robin_guard_detects_unlocked_access():
+    balancer = CheckedRoundRobin([target("a"), target("b")])
+    with pytest.raises(AssertionError, match="without holding the lock"):
+        balancer._next
+
+
+def test_smooth_weighted_guard_detects_unlocked_access():
+    balancer = SmoothWeightedRoundRobin([target("a"), target("b")])
+    balancer._scores = GuardedList(balancer._scores, balancer._lock)
+    with pytest.raises(AssertionError, match="without holding the lock"):
+        balancer._scores[0]
+
+
 # --- concurrent selection (unit) ------------------------------------------------------
+#
+# Stress tests: 50 threads hammering one balancer. Exact totals are what correct
+# locking predicts, but passing runs are evidence, not proof, of race freedom. A
+# race can stay hidden by thread scheduling (and by the GIL). The deterministic
+# lock-discipline tests above are the real guard.
 
 
 @pytest.mark.parametrize(
@@ -96,26 +202,12 @@ def test_make_balancer_selects_strategy(targets, balance, expected):
     ],
     ids=["round_robin", "weighted_3_1"],
 )
-def test_concurrent_selection_loses_no_updates(balancer, expected):
+def test_concurrent_selection_keeps_exact_totals(balancer, expected):
     # 50 threads x 60 picks = 3000 picks, a whole number of cycles for both cases.
-    # Any lost or duplicated state update would skew the exact counts.
+    # A lost or duplicated state update would usually skew the exact counts.
     shared = balancer()
-    barrier = threading.Barrier(50)
-    counts: Counter = Counter()
-    counts_lock = threading.Lock()
-
-    def worker():
-        barrier.wait()
-        local = Counter(shared.choose().host for _ in range(60))
-        with counts_lock:
-            counts.update(local)
-
-    threads = [threading.Thread(target=worker) for _ in range(50)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert counts == expected
+    per_thread = run_concurrently(lambda i: Counter(shared.choose().host for _ in range(60)), 50)
+    assert sum(per_thread, Counter()) == expected
 
 
 # --- real forwarding (integration) ------------------------------------------------------
@@ -162,22 +254,12 @@ def test_concurrent_requests_split_exactly_by_weight(mocks):
     a, b, _ = mocks
     targets = [{"url": a.url, "weight": 3}, {"url": b.url, "weight": 1}]
     with running_gateway({"routes": [route("/w", targets, "weighted_round_robin")]}) as port:
-        barrier = threading.Barrier(40)
-        statuses, lock = [], threading.Lock()
-
-        def worker():
-            barrier.wait()
-            status = send(port, "GET", "/w", timeout=30).status
-            with lock:
-                statuses.append(status)
-
-        threads = [threading.Thread(target=worker) for _ in range(40)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-    assert statuses.count(200) == 40
-    assert (a.request_count, b.request_count) == (30, 10)
+        responses = run_concurrently(lambda i: send(port, "GET", "/w", timeout=30), 40)
+    assert len(responses) == 40
+    assert [r.status for r in responses] == [200] * 40
+    served = Counter(r.headers["X-Upstream"] for r in responses)
+    assert served == {"lb-a": 30, "lb-b": 10}  # what clients saw...
+    assert (a.request_count, b.request_count) == (30, 10)  # ...matches what upstreams received
 
 
 def test_routes_balance_independently(mocks):
@@ -186,7 +268,9 @@ def test_routes_balance_independently(mocks):
     config = {"routes": [route("/one", targets, "round_robin"), route("/two", targets, "round_robin")]}
     with running_gateway(config) as port:
         order = [(path, send(port, "GET", path).headers["X-Upstream"]) for path in ["/one", "/two"] * 3]
-    # With shared state, /one would see lb-a, lb-a, lb-b... instead of alternating.
+    # Requests alternate /one, /two, /one, ... With a single shared rotation the
+    # picks would run a, b, a, b, a, b in arrival order, so /one would always get
+    # lb-a and /two always lb-b. With per-route rotation each route alternates.
     assert [u for p, u in order if p == "/one"] == ["lb-a", "lb-b", "lb-a"]
     assert [u for p, u in order if p == "/two"] == ["lb-a", "lb-b", "lb-a"]
 
@@ -197,13 +281,10 @@ def test_selection_lock_is_not_held_during_upstream_calls(mocks):
     a, b, _ = mocks
     targets = [{"url": a.url}, {"url": b.url}]
     with running_gateway({"routes": [route("/rr", targets, "round_robin")]}) as port:
-        threads = [threading.Thread(target=send, args=(port, "GET", "/rr/slow?delay=1")) for _ in range(4)]
         started = time.monotonic()
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        responses = run_concurrently(lambda i: send(port, "GET", "/rr/slow?delay=1", timeout=30), 4)
         elapsed = time.monotonic() - started
+    assert [r.status for r in responses] == [200] * 4
     assert elapsed < 2.5
     assert (a.request_count, b.request_count) == (2, 2)
 
@@ -216,6 +297,77 @@ def test_failed_target_is_not_skipped(mocks, dead_upstream_url):
     with running_gateway({"routes": [route("/rr", targets, "round_robin")]}) as port:
         statuses = [send(port, "GET", "/rr").status for _ in range(4)]
     assert statuses == [200, 502, 200, 502]
+
+
+# --- rejected requests never take a turn ------------------------------------------------
+#
+# The balancer sits in the proxy, at the end of the pipeline, so a request that auth
+# or the rate limiter rejects never reaches choose(). Each test uses an odd number of
+# rejections: had they advanced a two-target rotation, the next accepted request
+# would land on the other target.
+
+
+def test_rejected_auth_requests_do_not_advance_rotation(mocks):
+    a, b, _ = mocks
+    secured = {
+        **route("/secure", [{"url": a.url}, {"url": b.url}], "round_robin"),
+        "auth": {"type": "api_key", "header": "X-API-Key", "keys": ["good"]},
+    }
+    good = {"X-API-Key": "good"}
+    with running_gateway({"routes": [secured]}) as port:
+        served = [send(port, "GET", "/secure", headers=good).headers["X-Upstream"]]
+        rejected = [send(port, "GET", "/secure", headers={"X-API-Key": f"bad{i}"}).status for i in range(3)]
+        served.append(send(port, "GET", "/secure", headers=good).headers["X-Upstream"])
+        rejected.append(send(port, "GET", "/secure").status)  # no key at all
+        served.append(send(port, "GET", "/secure", headers=good).headers["X-Upstream"])
+    assert rejected == [401] * 4
+    assert served == ["lb-a", "lb-b", "lb-a"]  # rotation advanced only for accepted requests
+    assert (a.request_count, b.request_count) == (2, 1)
+
+
+def test_rate_limited_requests_do_not_advance_rotation(mocks):
+    a, b, _ = mocks
+    limited = {
+        **route("/limited", [{"url": a.url}, {"url": b.url}], "round_robin"),
+        "rate_limit": {"requests": 2, "window": "1s", "strategy": "sliding_window", "per": "ip"},
+    }
+    with running_gateway({"routes": [limited]}) as port:
+        first = [send(port, "GET", "/limited") for _ in range(2)]
+        throttled = [send(port, "GET", "/limited").status for _ in range(3)]
+        time.sleep(1.1)  # the first accepted request leaves the 1s sliding window
+        after = send(port, "GET", "/limited")
+    assert [r.status for r in first] == [200, 200]
+    assert throttled == [429] * 3
+    assert [r.headers["X-Upstream"] for r in first] == ["lb-a", "lb-b"]
+    assert (after.status, after.headers["X-Upstream"]) == (200, "lb-a")  # not lb-b
+    assert (a.request_count, b.request_count) == (2, 1)
+
+
+# --- configuration warnings --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "balance, weights, warns",
+    [
+        ("round_robin", [3, 1], True),
+        ("round_robin", [1, 1], False),
+        ("weighted_round_robin", [3, 1], False),
+    ],
+)
+def test_round_robin_with_weights_warns_at_startup(caplog, balance, weights, warns):
+    from gatewaykit.config import parse_config
+    from gatewaykit.gateway import Gateway
+
+    targets = [{"url": f"http://127.0.0.1:{9000 + i}", "weight": w} for i, w in enumerate(weights)]
+    config = parse_config({"routes": [route("/svc", targets, balance)]})
+    with caplog.at_level("WARNING", logger="gatewaykit.gateway"):
+        Gateway(config)
+    warned = "are ignored" in caplog.text
+    assert warned is warns
+    if warns:
+        assert "route /svc" in caplog.text
+        assert f"weights {weights} are ignored" in caplog.text
+        assert "use weighted_round_robin" in caplog.text
 
 
 # --- supplied config: /api/products is weighted 3:1 across 3003 and 3004 ---------------

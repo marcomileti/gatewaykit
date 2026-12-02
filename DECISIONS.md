@@ -16,7 +16,7 @@ The brief says a clean gateway that handles three features well beats a brittle 
 | 6 | **Load balancing** (round robin, smooth weighted) | Valuable but not safety-critical. Started only once 1–5 were tested. |
 | — | **Not built:** retry, circuit breaker, transforms, health checks | Each is a self-contained middleware or balancer extension (see "Architecture"). I chose depth and tests on 1–6 over shallow versions of these. |
 
-Each milestone was committed only after its tests passed. Between milestones I ran live checks against real processes and an independent review. The fixes from those are their own commits, so the history shows what was found and when.
+Each milestone was committed only after its tests passed. Between milestones I ran live checks against real processes and had an independent AI reviewer (Agent 2) review the work. The fixes from those are their own commits, so the history shows what was found and when.
 
 ## Architecture
 
@@ -99,15 +99,18 @@ socket ─► server.py ─► gateway.py ─────────► route p
 ## Load balancing
 
 - **The strategy follows `balance`:** `round_robin` → `RoundRobin`, `weighted_round_robin` → `SmoothWeightedRoundRobin`. A route with one target (`url`, or a one-item `targets` list) uses `SingleTarget`, which has no state and no lock. `balance` defaults to `round_robin` when omitted.
-- **`round_robin` ignores weights.** That's the literal meaning of plain round robin, and the config gives each strategy its own name. A config that wants weights asks for `weighted_round_robin`. Weights must be integers ≥ 1; zero is rejected when the config loads.
+- **`round_robin` ignores weights, with a warning.** That's the literal meaning of plain round robin, and the config gives each strategy its own name. A config that wants weights asks for `weighted_round_robin`. The spec doesn't say `round_robin` should use weights, so I kept this behaviour. But a route with `round_robin` and any weight other than 1 now logs a startup warning naming the route and its weights and suggesting `weighted_round_robin`, so the even split is never a surprise (`test_round_robin_with_weights_warns_at_startup`). Weights must be integers ≥ 1; zero is rejected when the config loads.
 - **Weighted uses smooth weighted round robin** (nginx's algorithm) rather than repeating each target `weight` times in a row. Each pick adds every target's weight to a running score, picks the highest score (ties go to the earliest target in the config), and subtracts the total weight from the winner. Over any run of `sum(weights)` picks, each target gets exactly `weight` turns, and they're spread out: 3:1 gives `A A B A`, not `A A A B`, so the lighter target never waits a whole block. Tests check nginx's reference sequence for 5:1:1 and exact shares for several weight sets.
-- **Each route has its own balancing state.** Each route's `UpstreamProxy` builds its own balancer at startup, so two routes listing the same URLs rotate independently (`test_routes_balance_independently`).
-- **Thread safety:** each balancer has one lock, held only while it updates its rotation position or scores. `UpstreamProxy` calls `choose()` and gets the target after the lock is released, so all network I/O runs unlocked. Tests:
-  - 50 threads × 60 picks give exact counts (no lost updates).
-  - 40 concurrent HTTP requests on a 3:1 route reach the mocks exactly 30/10.
-  - Four 1-second upstream calls through one balancer finish in about 1 s, not 4 s, so the lock isn't held during the upstream call.
+- **Each route has its own balancing state.** Each route's `UpstreamProxy` builds its own balancer at startup, so two routes listing the same URLs rotate independently. The test alternates requests between two such routes: with one shared rotation, one route would always get target A and the other always B (`test_routes_balance_independently`).
+- **Only accepted requests take a turn.** The balancer is called from the proxy at the end of the pipeline. A request rejected with 401 (auth) or 429 (rate limit) never reaches `choose()`, so it doesn't advance the rotation. Integration tests use an odd number of rejections, so a rotation that wrongly advanced would send the next accepted request to the other target (`test_rejected_auth_requests_do_not_advance_rotation`, `test_rate_limited_requests_do_not_advance_rotation`).
+- **Thread safety:** each balancer has one lock, held only while it reads and updates its rotation position or scores. `UpstreamProxy` calls `choose()` and gets the target after the lock is released, so all network I/O runs unlocked. The evidence comes in two kinds:
+  - **Deterministic lock tests (the real guard).** Test versions of the balancers check, on *every* read and write of their rotation state, that the lock is held (`test_round_robin_reads_and_writes_rotation_only_under_lock`, `test_smooth_weighted_reads_and_writes_scores_only_under_lock`). Sanity tests confirm the checks fail when state is touched without the lock. A mutation check (a `choose()` that skips the lock) was caught by both.
+  - **Stress and integration tests (supporting evidence, not proof).** 50 threads × 60 picks give the exact totals correct locking predicts. 40 concurrent HTTP requests on a 3:1 route split exactly 30/10, both in what clients received and in what the mocks counted. Four 1-second upstream calls through one balancer finish in about 1 s, not 4 s, so the lock isn't held during the upstream call. Passing runs are consistent with no races, but thread scheduling and the GIL can hide a race, which is why the deterministic tests exist. The concurrent tests use a helper that collects every response, re-raises any worker exception, and checks every status. A crashed request can't silently disappear from the results.
 - **For the supplied config,** `/api/products` sends `A A B A …` across `:3003`/`:3004`. 80 real requests reach them exactly 60/20, and `strip_prefix` applies on both targets. (80, not more, keeps the test under the supplied global default of 100 requests per IP per minute.)
-- **Limitation: dead targets are not skipped.** `health_check` and `retry` aren't implemented, so a dead target still gets its turn and returns 502 for that request (`test_failed_target_is_not_skipped`). The other targets are unaffected. Passive failure tracking plus `health_check` would let the balancer skip unhealthy targets. That's the natural next step, and the `Balancer.choose()` interface leaves room for it.
+- **Limitation: unhealthy targets are not skipped.** `health_check` and `retry` aren't implemented, so a failing target keeps getting its turns, and each of those requests fails (`test_failed_target_is_not_skipped`). The other targets are unaffected.
+  - **What the client sees depends on how the target fails.** An unreachable target (connection refused or reset, DNS failure) returns **502**: quickly on Linux, after about 2 s per address on Windows. A target that accepts the connection but hangs returns **504** once the route's timeout expires. That client waits the full timeout (5–30 s with the supplied config), which also holds a gateway thread that long.
+  - **How often requests fail depends on the weights.** With `weighted_round_robin`, a failing target with weight `w` fails `w / sum(weights)` of the route's requests. On the supplied `/api/products` route, a dead `:3003` (weight 3) fails 75% of requests, and a dead `:3004` (weight 1) fails 25%. With `round_robin`, each of `n` targets fails `1/n` of requests, whatever its configured weight.
+  - Passive failure tracking plus `health_check` would let the balancer skip unhealthy targets. That's the natural next step, and the `Balancer.choose()` interface leaves room for it.
 
 ## Request hardening
 
@@ -149,7 +152,7 @@ Three things found problems the unit tests had missed. I fixed each one with a r
 | IPv4-only listener: about 2 s stall per request for clients resolving `localhost` to `::1` | Dual-stack listener, falling back to IPv4 | `test_default_bind_accepts_ipv4_and_ipv6` |
 | After that change, IPv4 clients appeared as `::ffff:a.b.c.d`, splitting per-IP limits | Convert back to plain IPv4 | `test_client_ip_unwraps_ipv4_mapped_addresses`, `test_ipv4_and_ipv6_clients_get_separate_budgets` |
 
-**2. Independent review** (a separate review pass over the code, independent of the implementing agent):
+**2. Independent AI review of request handling and rate limiting** (by Agent 2, a second AI agent acting as independent reviewer, separate from Agent 1, which implemented the code):
 
 | # | Finding | Fix | Regression test |
 |---|---|---|---|
@@ -160,7 +163,7 @@ Three things found problems the unit tests had missed. I fixed each one with a r
 | 5 | Unauthenticated traffic could drain a `per: global` bucket and lock everyone out | Auth runs before `per: global` limits | `test_unauthenticated_traffic_cannot_drain_a_global_bucket`, `test_inherited_global_limit_follows_the_per_global_auth_ordering` |
 | 6 | Docs overstated slow-client protection | Corrected (see "Request hardening") | — |
 
-**3. Follow-up hardening** (the second agent's auth and rate-limit pass):
+**3. Follow-up hardening of auth and rate limiting** (implemented by Agent 2, the reviewer, while Agent 1 built load balancing):
 
 | Change | Regression test |
 |---|---|
@@ -170,7 +173,18 @@ Three things found problems the unit tests had missed. I fixed each one with a r
 | The concurrent-request test helper now reports worker failures. Before, a crashed request just went missing, so `set(statuses) == {200}` could pass with most requests failing. | `test_fire_concurrently_reports_failed_workers` |
 | The supplied-config products test no longer depends on balancer position | (test change) |
 
-**4. Final consistency pass:**
+**4. Independent AI review of load balancing** (Agent 2 reviewing Agent 1's balancer; fixed in the final pass):
+
+| # | Finding | Fix | Regression test |
+|---|---|---|---|
+| 1 | Concurrency tests only showed correct totals. That doesn't prove state is changed under the lock, and the docs called it "no lost updates". | Deterministic tests that check, on every access, that rotation state is read and written with the lock held, plus sanity tests showing those checks fail when the lock is skipped. The stress tests are kept and described as supporting evidence, not proof. | `test_round_robin_reads_and_writes_rotation_only_under_lock`, `test_smooth_weighted_reads_and_writes_scores_only_under_lock`, `test_*_guard_detects_unlocked_access` |
+| 2 | `round_robin` with weights silently splits traffic evenly | Startup warning naming the route and weights (behaviour unchanged) | `test_round_robin_with_weights_warns_at_startup` |
+| 3 | Concurrent integration tests could lose a crashed worker and didn't check every status | `run_concurrently` helper: collects every result, re-raises worker exceptions, fails on a stuck worker. Tests check all statuses and what each client received. | `test_concurrent_requests_split_exactly_by_weight`, `test_selection_lock_is_not_held_during_upstream_calls`, `test_concurrent_selection_keeps_exact_totals` |
+| 4 | No coverage that rejected requests leave the rotation alone | Integration tests with an odd number of 401 or 429 rejections | `test_rejected_auth_requests_do_not_advance_rotation`, `test_rate_limited_requests_do_not_advance_rotation` |
+| 5 | The route-isolation test's comment described the wrong failure pattern | Comment corrected: with a shared rotation, one route would always get A and the other always B | `test_routes_balance_independently` |
+| 6 | Docs didn't say how unhealthy targets fail | Documented 502 (unreachable) vs 504 (hanging, after the full timeout), and that the failure share is `w / sum(weights)` | — |
+
+**5. Final consistency pass:**
 
 - `auth.header` is now checked against RFC 9110's rules for header names when the config loads (`test_valid_auth_header_names_accepted`, plus invalid cases in `test_malformed_config_reports_location`).
 - `rate_limit: null` inheritance is now documented and tested.
@@ -210,12 +224,12 @@ The whole supplied config must load, including features that aren't built. My ru
 | Request hardening (framing, chunk sizes, path normalisation) | Done |
 | `auth` (API key, with `WWW-Authenticate` challenge) | Done |
 | `rate_limit` / `global_rate_limit` (fixed and sliding window, `per: ip` and `per: global`) | Done |
-| Load balancing (`round_robin`, smooth `weighted_round_robin`) | Done. Unhealthy targets are not skipped. |
+| Load balancing (`round_robin`, smooth `weighted_round_robin`) | Done. Unhealthy targets are not skipped (502 or 504 on their turns). |
 | `retry`, `circuit_breaker`, transforms, `health_check` | Not implemented. Accepted and ignored, with a startup warning. |
 
 ## Testing approach
 
-One command, `python -m pytest`, runs **276 tests in about 20 s, with none skipped**. The tests need nothing outside the repo.
+One command, `python -m pytest`, runs **285 tests in about 20 s, with none skipped**. The tests need nothing outside the repo.
 
 - **Integration tests over real sockets:** a real gateway in front of real mock upstreams (`mock_upstream.py`). The mocks echo requests and provide slow, slow-drip, chunked, dropped-connection and fixed-status endpoints, plus a request counter used to prove that rejected requests never reach the upstream.
 - **Three kinds of config:**
@@ -224,7 +238,8 @@ One command, `python -m pytest`, runs **276 tests in about 20 s, with none skipp
   - Many small inline configs.
 - **The real entry point** `python -m gatewaykit` is tested as a subprocess: config path from the command line and from the environment variable, and exit code 2 on a bad config.
 - **Raw-socket tests** send malformed HTTP that `http.client` would refuse to send.
-- **Unit tests** cover config parsing, the router, path rewriting, the rate limiters (fake clock, thread races) and the balancers (exact pick sequences, concurrent selection).
+- **Unit tests** cover config parsing, the router, path rewriting, the rate limiters (fake clock, clock read under the lock, thread races) and the balancers (exact pick sequences, deterministic lock-held checks, concurrent selection).
+- **Concurrency tests are supporting evidence, not proof.** Exact totals under 50 threads are what correct locking predicts, but scheduling can hide a race. So each lock-protected component also has a deterministic test that checks its state is only touched under the lock (`test_clock_is_read_under_the_lock`, the balancer lock tests).
 - **Avoiding flaky tests:** windows are long wherever exact counts are asserted. The concurrency and hardening tests were rerun several times during development, and the full suite three times after the two agents' work was combined, with identical results.
 
 ## How I used AI tools
@@ -234,8 +249,8 @@ I used Claude Code throughout, as an implementer working under close direction r
 1. **Plan before code.** The first prompt asked for an architecture, an implementation order, assumptions and a testing strategy, with no code ("Do not implement yet"). Implementation started only after I approved the plan, with extra requirements added at that point.
 2. **Gated milestones.** Each instruction named the milestone, constraints (no proxy libraries, nothing hardcoded from the example config, locks never held during I/O), and a **stop point**: "stop after X and report". At each stop I reviewed the report, test results and commits before approving the next step. Every milestone was committed separately after its tests passed.
 3. **Verification beyond unit tests.** I asked for verification against real processes with real HTTP, not just pytest. That surfaced the per-address connect timeout and the dual-stack stall, both invisible in the in-process tests.
-4. **Independent review.** I had the code reviewed separately and fed the findings back as a targeted list ("keep changes targeted, avoid rewrites"). Each finding was fixed with a regression test, or documented where a fix would be out of scope.
-5. **Two agents in parallel.** Load balancing (agent 1) and auth/rate-limit follow-ups (agent 2) were built at the same time, with explicit rules:
+4. **Independent AI review.** A second AI agent (Agent 2) acted as an independent reviewer of the implementing agent's (Agent 1's) work. It reviewed twice: first request handling and rate limiting, then load balancing. I passed its findings to Agent 1 as a targeted list ("keep changes targeted, avoid rewrites"). Each finding was fixed with a regression test, or documented where a fix would be out of scope. The findings and their tests are listed above under "Review findings and regression tests".
+5. **Two agents in parallel.** Agent 2 also implemented the auth and rate-limit follow-ups while Agent 1 built load balancing at the same time, with explicit rules:
    - Each agent owned specific files and must not edit the other's.
    - No `git add .`: only explicit-path staging.
    - Agent 1 added its own load-balancing test file instead of touching shared helpers.
@@ -244,7 +259,8 @@ I used Claude Code throughout, as an implementer working under close direction r
    One existing supplied-config test relied on load-balancing order. Agent 1 flagged it instead of editing a file it didn't own. Agent 2's commit made that test independent of order.
 6. **Checking the AI's claims.** The agents were told to report what actually happened and to fix failures before moving on. Things that caught them out, and were corrected:
    - a test that could never fail;
-   - a test whose comment claimed more than it checked;
+   - a test whose comment claimed more than it checked, and another whose comment described the wrong failure pattern;
+   - stress tests described as proof of race freedom when they are only evidence;
    - documentation that overstated slow-client protection;
    - an expected status that turned out to be wrong because of standard-library behaviour (`//` collapsing).
 

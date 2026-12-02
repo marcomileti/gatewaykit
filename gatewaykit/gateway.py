@@ -80,6 +80,17 @@ def build_route_handler(route: RouteConfig, config: GatewayConfig) -> Handler:
     else:
         middlewares += [m for m in (limiter, auth) if m is not None]
 
+    targets = route.upstream.targets
+    if route.upstream.balance == "round_robin" and len(targets) > 1 and any(t.weight != 1 for t in targets):
+        # Plain round robin ignores weights by design; say so rather than silently
+        # distributing evenly when the config looks like it expects a weighted split.
+        log.warning(
+            "route %s: balance is round_robin, so target weights %s are ignored; "
+            "use weighted_round_robin to apply them",
+            route.path,
+            [t.weight for t in targets],
+        )
+
     for section in route.unsupported:
         log.warning("route %s: %r is not implemented; section ignored", route.path, section)
 
