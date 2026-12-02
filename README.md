@@ -50,7 +50,7 @@ The tests are self-contained: they start their own mock upstreams and gateways o
 - [x] `global_timeout` and per-route `upstream.timeout` (504 on timeout, 502 if the upstream fails)
 - [x] `auth` (`api_key`): 401 for a missing or invalid key, and the key is not forwarded upstream
 - [x] `global_rate_limit` / `rate_limit`: `fixed_window` and `sliding_window`, `per: ip` and `per: global`. Over the limit returns 429 with `Retry-After`.
-- [ ] `upstream.targets` / `balance` (parsed; uses the first target)
-- [ ] `retry`, `circuit_breaker`, `request_transform`, `response_transform`, `health_check` (accepted and ignored)
+- [x] `upstream.targets` / `balance`: `round_robin` (weights ignored) and `weighted_round_robin` (smooth, nginx-style: 3:1 gives A A B A). Each route keeps its own rotation. Dead targets are not skipped, because `health_check` isn't implemented.
+- [ ] `retry`, `circuit_breaker`, `request_transform`, `response_transform`, `health_check` (accepted and ignored, with a warning at startup)
 
 See [DECISIONS.md](DECISIONS.md) for the reasoning behind each choice.
