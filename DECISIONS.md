@@ -54,6 +54,9 @@ socket ─► server.py ─► gateway.py ─────────► route p
   - Connection refused, reset, DNS failure, malformed or cut-off reply, or a body over 50 MiB → **502** `bad_gateway`.
   - The upstream's own 4xx or 5xx responses pass through unchanged, because the client should see the upstream's actual error.
   - Every failure is logged with the upstream, method and path.
+- **Connecting also counts against the deadline.** Python's `socket.create_connection` applies its timeout to *each* address a hostname resolves to, one after another. So `localhost` (which resolves to both `::1` and `127.0.0.1`) could take twice the route timeout. The proxy uses its own connect function that gives each address attempt only the time left. DNS lookup itself is still not time-limited, because the standard library offers no timeout for it. That is acceptable for the IP and `localhost` upstreams used here.
+- **Listening on IPv6 and IPv4 by default.** The gateway binds `::` with IPv4 also accepted, and falls back to `0.0.0.0` if IPv6 isn't available. With IPv4 only, a client that resolves `localhost` to `::1` first stalled for about 2 s per request on Windows. A live test measured it: every request was about 2 s slow until this changed.
+- **A known platform quirk:** on Windows, connecting to a port nobody is listening on takes about 2 s per address, because the OS retries after being refused. A plain `socket.connect()` shows the same delay. So a dead `localhost` upstream returns 502 after about 4 s on Windows, and immediately on Linux. The deadline fix above means this delay can never exceed the route's timeout.
 - **No locks are held around network calls.** Nothing in the proxy path uses shared mutable state, so slow upstreams only block their own threads (`test_slow_upstream_does_not_block_other_requests`). The rate limiter and balancer will follow the same rule: hold the lock only to update counters, never during I/O.
 
 ## Config handling

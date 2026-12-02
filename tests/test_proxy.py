@@ -106,6 +106,22 @@ def test_slow_upstream_does_not_block_other_requests(upstream_a):
             t.join()
 
 
+def test_connect_honours_total_deadline_across_addresses(monkeypatch):
+    # Regression: socket.create_connection applies the timeout to *each* address,
+    # so a host resolving to two black-holed addresses took 2x the route timeout.
+    import socket as socket_mod
+
+    from gatewaykit import proxy
+
+    blackholes = [(socket_mod.AF_INET, socket_mod.SOCK_STREAM, 6, "", ("10.255.255.1", 81))] * 3
+    monkeypatch.setattr(proxy.socket, "getaddrinfo", lambda *a, **k: blackholes)
+    connect = proxy._connector(time.monotonic() + 0.4)
+    started = time.monotonic()
+    with pytest.raises(OSError):  # TimeoutError, or "unreachable" on networks that reject fast
+        connect(("upstream.example", 81))
+    assert time.monotonic() - started < 0.8
+
+
 # --- upstream failures --------------------------------------------------------------
 
 

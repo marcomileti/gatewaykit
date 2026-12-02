@@ -185,6 +185,34 @@ def test_invalid_content_length_rejected(gateway):
         assert s.recv(4096).startswith(b"HTTP/1.1 400")
 
 
+def test_default_bind_accepts_ipv4_and_ipv6(upstream_a):
+    # Regression: an IPv4-only listener made "localhost" clients stall ~2s on Windows.
+    from gatewaykit.config import parse_config
+    from gatewaykit.gateway import Gateway
+    from gatewaykit.server import create_server
+
+    if not socket.has_ipv6:
+        pytest.skip("no IPv6 on this host")
+    config = parse_config({"routes": [{"path": "/x", "methods": ["GET"], "upstream": {"url": upstream_a.url}}]})
+    server = create_server(Gateway(config), None, 0)
+    import threading
+
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        if server.address_family != socket.AF_INET6:
+            pytest.skip("dual-stack bind unavailable on this host")
+        for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+            with socket.socket(family) as s:
+                s.settimeout(2)
+                s.connect((host, server.port))
+                s.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                assert s.recv(4096).startswith(b"HTTP/1.1 200")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_oversized_body_rejected(gateway, monkeypatch):
     import gatewaykit.server
 

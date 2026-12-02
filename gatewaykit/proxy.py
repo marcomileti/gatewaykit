@@ -79,6 +79,7 @@ class UpstreamProxy:
         deadline = time.monotonic() + self.timeout
         conn_cls = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
         conn = conn_cls(target.host, target.port, timeout=self.timeout)
+        conn._create_connection = _connector(deadline)  # connect within the same total deadline
         try:
             conn.connect()
             # getresponse() may detach conn.sock, so keep our own reference for deadline updates.
@@ -127,6 +128,35 @@ class UpstreamProxy:
             return cleaned
         # The server sets Content-Length from the (decoded) buffered body.
         return without_headers(cleaned, ["content-length"])
+
+
+def _connector(deadline: float):
+    """Replacement for socket.create_connection that honours one total deadline.
+
+    The stdlib version applies its timeout to *each* resolved address in turn,
+    so a hostname with two unresponsive addresses (e.g. ``localhost`` -> ::1 and
+    127.0.0.1) could take twice the configured timeout. Here every attempt gets
+    only the time remaining. (DNS resolution itself is not bounded; see DECISIONS.md.)
+    """
+
+    def create_connection(address, timeout=None, source_address=None):
+        host, port = address
+        last_error: OSError | None = None
+        for family, sock_type, proto, _, sockaddr in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("upstream deadline exceeded while connecting")
+            sock = socket.socket(family, sock_type, proto)
+            try:
+                sock.settimeout(remaining)
+                sock.connect(sockaddr)
+                return sock
+            except OSError as exc:
+                sock.close()
+                last_error = exc
+        raise last_error or OSError(f"no addresses found for {host}")
+
+    return create_connection
 
 
 def _apply_deadline(sock: socket.socket, deadline: float) -> None:

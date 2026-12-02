@@ -29,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("GATEWAYKIT_CONFIG"),
         help="path to the gateway YAML config (default: $GATEWAYKIT_CONFIG)",
     )
-    parser.add_argument("--host", default="0.0.0.0", help="interface to bind (default: 0.0.0.0)")
+    parser.add_argument("--host", help="interface to bind (default: all interfaces, IPv6+IPv4)")
     parser.add_argument("--port", type=int, help="override gateway.port from the config")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = parser.parse_args(argv)
@@ -50,10 +50,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         server = create_server(gateway, args.host, port)
     except OSError as exc:
-        log.error("cannot listen on %s:%d: %s", args.host, port, exc)
+        log.error("cannot listen on %s:%d: %s", args.host or "*", port, exc)
         return EXIT_BIND_ERROR
 
-    log.info("GatewayKit listening on %s:%d with %d routes", args.host, server.port, len(config.routes))
+    host, port = server.server_address[:2]
+    log.info("GatewayKit listening on [%s]:%d with %d routes", host, port, len(config.routes))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

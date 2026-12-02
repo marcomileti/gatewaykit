@@ -9,6 +9,7 @@ exact Content-Length so client connections stay in sync.
 from __future__ import annotations
 
 import logging
+import socket
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,7 +40,17 @@ class GatewayServer(ThreadingHTTPServer):
 
     def __init__(self, address: tuple[str, int], gateway: Gateway):
         self.gateway = gateway
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
         super().__init__(address, GatewayRequestHandler)
+
+    def server_bind(self) -> None:
+        if self.address_family == socket.AF_INET6:
+            # Dual-stack: one socket accepts both IPv6 and IPv4 clients. Without this,
+            # clients resolving "localhost" to ::1 first stall (~2s on Windows) before
+            # falling back to IPv4.
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
 
     @property
     def port(self) -> int:
@@ -187,5 +198,14 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         log.debug("%s - %s", self.client_address[0], format % args)
 
 
-def create_server(gateway: Gateway, host: str, port: int) -> GatewayServer:
-    return GatewayServer((host, port), gateway)
+def create_server(gateway: Gateway, host: str | None, port: int) -> GatewayServer:
+    """Bind the gateway. host=None means all interfaces: dual-stack IPv6+IPv4 if
+    the OS supports it, otherwise IPv4 only."""
+    if host is not None:
+        return GatewayServer((host, port), gateway)
+    if socket.has_ipv6:
+        try:
+            return GatewayServer(("::", port), gateway)
+        except OSError as exc:
+            log.info("IPv6 dual-stack bind failed (%s); falling back to IPv4", exc)
+    return GatewayServer(("0.0.0.0", port), gateway)
