@@ -97,6 +97,24 @@ def test_upstream_url_with_base_path():
     assert (target.host, target.port, target.base_path) == ("example.internal", 8000, "/v2")
 
 
+@pytest.mark.parametrize("header", ["X-API-Key", "Authorization", "x_custom.key", "X-Key~1"])
+def test_valid_auth_header_names_accepted(header):
+    cfg = parse_config(minimal(auth={"type": "api_key", "header": header, "keys": ["k"]}))
+    assert cfg.routes[0].auth.header == header
+
+
+def test_rate_limit_null_inherits_global_limit():
+    # `rate_limit: null` means "not set", same as omitting it: the route falls back
+    # to global_rate_limit. There is no per-route "unlimited" override.
+    data = minimal(rate_limit=None)
+    data["gateway"]["global_rate_limit"] = {"requests": 7, "window": "1m"}
+    cfg = parse_config(data)
+    route = cfg.routes[0]
+    assert route.rate_limit is None
+    assert cfg.rate_limit_for(route) == cfg.global_rate_limit
+    assert cfg.rate_limit_for(route).requests == 7
+
+
 def test_unknown_keys_warn_but_load(caplog):
     data = minimal(surprise=True)
     with caplog.at_level(logging.WARNING):
@@ -139,6 +157,11 @@ def test_unknown_keys_warn_but_load(caplog):
         (minimal(rate_limit={"requests": 5}), r"rate_limit.window"),
         (minimal(auth={"type": "jwt", "header": "A", "keys": ["k"]}), r"auth.type"),
         (minimal(auth={"type": "api_key", "header": "A", "keys": []}), r"auth.keys"),
+        (minimal(auth={"type": "api_key", "header": "X API Key", "keys": ["k"]}), r"auth.header"),
+        (minimal(auth={"type": "api_key", "header": "X-Key:", "keys": ["k"]}), r"auth.header"),
+        (minimal(auth={"type": "api_key", "header": "X-Kéy", "keys": ["k"]}), r"auth.header"),
+        (minimal(auth={"type": "api_key", "header": "X-Key\r\nEvil", "keys": ["k"]}), r"auth.header"),
+        (minimal(auth={"type": "api_key", "header": "", "keys": ["k"]}), r"auth.header"),
         (minimal(retry="always"), r"routes\[0\].retry"),
     ],
 )

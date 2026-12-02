@@ -173,6 +173,9 @@ def parse_config(data: Any) -> GatewayConfig:
     )
 
 
+# RFC 9110 §5.1: a field name is a "token" (letters, digits and !#$%&'*+-.^_`|~).
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
 _DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)\s*$")
 _UNIT_SECONDS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
 
@@ -325,6 +328,8 @@ def _auth(data: Any, where: str) -> AuthConfig:
     if auth_type not in AUTH_TYPES:
         raise ConfigError(f"{where}.type: must be one of {sorted(AUTH_TYPES)} (got {auth_type!r})")
     header = _str(raw.get("header"), f"{where}.header")
+    if not _HEADER_NAME.fullmatch(header):
+        raise ConfigError(f"{where}.header: {header!r} is not a valid HTTP header name")
     keys = raw.get("keys")
     if not isinstance(keys, list) or not keys:
         raise ConfigError(f"{where}.keys: must be a non-empty list")

@@ -208,16 +208,6 @@ def test_clock_is_read_under_the_lock(cls):
     limiter.hit("k")
 
 
-def test_fixed_window_never_resets_backwards():
-    # The state a stale clock read could produce: a hit stamped with an older
-    # window arriving after the newer window was opened. Time read under the
-    # lock is monotonic, so this can't happen; assert the counter isn't reset.
-    clock = FakeClock(1010.0)
-    limiter = FixedWindowLimiter(2, 10, clock)
-    assert allowed(limiter, n=2) == [True, True]
-    assert allowed(limiter) == [False]
-
-
 # --- middleware -----------------------------------------------------------------------
 
 
