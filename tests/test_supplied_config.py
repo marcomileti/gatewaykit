@@ -67,6 +67,22 @@ def test_orders_accepts_put(gateway):
     assert res.json()["body"] == '{"qty": 2}'
 
 
+def test_products_strips_prefix(gateway):
+    echo = send(gateway, "GET", "/api/products/123").json()
+    assert echo["path"] == "/123"
+    assert echo["upstream"] == "upstream-3003"  # first target until load balancing lands
+
+
+def test_legacy_strips_prefix(gateway):
+    echo = send(gateway, "GET", "/api/legacy/v1/data?page=2").json()
+    assert (echo["upstream"], echo["path"], echo["query"]) == ("upstream-3005", "/v1/data", "page=2")
+
+
+def test_orders_route_timeout_is_5s_not_global_30s(config):
+    orders = next(r for r in config.routes if r.path == "/api/orders")
+    assert config.timeout_for(orders) == 5.0
+
+
 def test_method_filtering(gateway):
     res = send(gateway, "POST", "/api/products")
     assert res.status == 405

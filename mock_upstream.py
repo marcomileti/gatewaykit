@@ -7,6 +7,7 @@ Endpoints (any method; matched on the path's trailing segments, so
     .../slow?delay=<s>   sleeps <s> seconds, then echoes
     .../cookies          sets two Set-Cookie headers (duplicate header handling)
     .../chunked          responds with Transfer-Encoding: chunked
+    .../drip?chunks=&interval=   sends a chunked body slowly, piece by piece
     .../drop             closes the connection without responding
     anything else        echoes the request back as JSON
 
@@ -104,6 +105,10 @@ class MockUpstreamHandler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True}, extra=[("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
         if last == "chunked":
             return self._chunked([b'{"chunked": ', b"true}"])
+        if last == "drip":
+            pieces = int(query.get("chunks", ["5"])[0])
+            interval = float(query.get("interval", ["0.2"])[0])
+            return self._chunked([b"."] * pieces, interval=interval)
         if last == "drop":
             self.close_connection = True
             return None
@@ -136,7 +141,7 @@ class MockUpstreamHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def _chunked(self, chunks: list[bytes]) -> None:
+    def _chunked(self, chunks: list[bytes], interval: float = 0.0) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("X-Upstream", self.server.name)
@@ -144,6 +149,8 @@ class MockUpstreamHandler(BaseHTTPRequestHandler):
         self.end_headers()
         for chunk in chunks:
             self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            self.wfile.flush()
+            time.sleep(interval)
         self.wfile.write(b"0\r\n\r\n")
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002

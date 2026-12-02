@@ -45,6 +45,17 @@ socket ─► server.py ─► gateway.py ─────────► route p
 - **One upstream connection per request**, closed in `finally` on every code path. There's no connection pooling yet (see "Next steps").
 - **Limits:** request bodies are capped at 10 MiB (larger ones get 413). The listen backlog is raised from Python's default of 5 to 128, so bursts of concurrent requests aren't refused.
 
+## Prefix stripping, timeouts, upstream errors
+
+- **`strip_prefix`:** the route prefix is cut off on a whole-segment boundary, so `/api/products/123` becomes `/123`, and `/api/products` on its own becomes `/`. The query string is always kept. If an upstream URL has its own path (`http://host/v2`), that path is added in front: `/v2/123`.
+- **The timeout covers the whole upstream exchange, not each read.** `upstream.timeout` overrides `gateway.global_timeout`. The deadline covers connecting, sending, waiting for headers, and reading the body. Before each socket operation, the socket timeout is set to the time left before the deadline. A plain socket timeout only limits each individual `recv()`, so an upstream sending one byte every few seconds would never trigger it (`test_timeout_is_a_total_deadline_not_per_read` covers this case).
+- **Error mapping:**
+  - Deadline exceeded → **504** `gateway_timeout`.
+  - Connection refused, reset, DNS failure, malformed or cut-off reply, or a body over 50 MiB → **502** `bad_gateway`.
+  - The upstream's own 4xx or 5xx responses pass through unchanged, because the client should see the upstream's actual error.
+  - Every failure is logged with the upstream, method and path.
+- **No locks are held around network calls.** Nothing in the proxy path uses shared mutable state, so slow upstreams only block their own threads (`test_slow_upstream_does_not_block_other_requests`). The rate limiter and balancer will follow the same rule: hold the lock only to update counters, never during I/O.
+
 ## Config handling
 
 - The YAML is parsed into frozen dataclasses once, at startup. A malformed config stops the gateway with exit code 2 and a message naming the exact field, for example `routes[1].upstream.timeout: invalid duration '5x'`. It fails at startup rather than on the first request.
@@ -64,3 +75,35 @@ The whole supplied config must load, including features that aren't built yet. M
 | `rate_limit` / `global_rate_limit` | Parsed and validated, but not enforced. |
 | Multiple `targets` | All traffic goes to the first target. |
 | `retry`, `circuit_breaker`, `request_transform`, `response_transform`, `health_check` | Accepted as raw data and ignored. Requests are tried once and passed through unchanged. |
+
+## Current state
+
+| Feature | Status |
+|---|---|
+| Config loading and validation (with field-level errors) | Done |
+| Port, CLI argument / environment variable, `/health` | Done |
+| Proxying, 404, 405 | Done |
+| `strip_prefix` | Done |
+| `global_timeout`, per-route `timeout` (total deadline) | Done |
+| 502/504 error mapping | Done |
+| `auth` (API key) | Fails closed with 503. Next milestone. |
+| `rate_limit` / `global_rate_limit` | Parsed only. Next milestone. |
+| Load balancing (`targets`, `balance`) | Parsed; all traffic goes to the first target |
+| `retry`, `circuit_breaker`, transforms, `health_check` | Accepted and ignored, with a startup warning |
+
+## Testing approach
+
+Integration tests run over real sockets: a real gateway in front of real mock upstreams (`mock_upstream.py`), each started on an ephemeral port. Coverage:
+
+- The supplied `gateway.yaml`, with mocks started on whatever upstream ports it lists.
+- An alternative YAML file with different paths, ports, methods, timeouts and base paths.
+- The actual `python -m gatewaykit` entry point, started as a subprocess.
+
+Unit tests cover config parsing, the router, and path rewriting.
+
+## Next steps (beyond the planned milestones)
+
+- **Upstream connection pooling with keep-alive.** Opening a TCP connection per request is the biggest latency cost.
+- **Streaming bodies** for routes without transforms, so large responses aren't held in memory.
+- **Graceful shutdown** that drains in-flight requests.
+- **Structured access logs and metrics** (latency per route, upstream error rates).
