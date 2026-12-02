@@ -57,7 +57,7 @@ socket ─► server.py ─► gateway.py ─────────► route p
 - **Connecting also counts against the deadline.** Python's `socket.create_connection` applies its timeout to *each* address a hostname resolves to, one after another. So `localhost` (which resolves to both `::1` and `127.0.0.1`) could take twice the route timeout. The proxy uses its own connect function that gives each address attempt only the time left. DNS lookup itself is still not time-limited, because the standard library offers no timeout for it. That is acceptable for the IP and `localhost` upstreams used here.
 - **Listening on IPv6 and IPv4 by default.** The gateway binds `::` with IPv4 also accepted, and falls back to `0.0.0.0` if IPv6 isn't available. With IPv4 only, a client that resolves `localhost` to `::1` first stalled for about 2 s per request on Windows. A live test measured it: every request was about 2 s slow until this changed.
 - **A known platform quirk:** on Windows, connecting to a port nobody is listening on takes about 2 s per address, because the OS retries after being refused. A plain `socket.connect()` shows the same delay. So a dead `localhost` upstream returns 502 after about 4 s on Windows, and immediately on Linux. The deadline fix above means this delay can never exceed the route's timeout.
-- **No locks are held around network calls.** Nothing in the proxy path uses shared mutable state, so slow upstreams only block their own threads (`test_slow_upstream_does_not_block_other_requests`). The rate limiter follows the same rule (see "Rate limiting"), and the balancer will too.
+- **No locks are held around network calls.** Nothing in the proxy path uses shared mutable state, so slow upstreams only block their own threads (`test_slow_upstream_does_not_block_other_requests`). The rate limiter and the load balancer follow the same rule (see their sections).
 
 ## API key auth
 
@@ -87,6 +87,19 @@ socket ─► server.py ─► gateway.py ─────────► route p
   - **`per: global` → auth first.** An independent review pointed out that the original fixed order (rate limit first) let *unauthenticated* callers drain the route's single shared bucket and lock out every legitimate client: a cheap denial of service. Now only authenticated requests use the shared budget (`test_unauthenticated_traffic_cannot_drain_a_global_bucket`). The cost is that key guessing on such routes isn't rate-limited by the gateway. Constant-time comparison and long random keys limit that risk, and an outer per-IP limit is listed in "Next steps".
 - **The clock is read inside the lock.** The review also found the first version read the clock *before* taking the lock. A thread holding an older timestamp could then enter after a newer one. In the fixed window, it would see an "old" window number and reset the current window's counter. In the sliding window, it would append out of order, which breaks the oldest-first pruning. Reading the clock under the lock means time only moves forward from one locked section to the next (`test_clock_is_read_under_the_lock`).
 - **Tests use a fake clock** to check exact boundaries: the fixed window resets at exactly `k·W`, and a sliding entry expires at exactly `t + W`. Integration tests use 1-hour windows so a burst can never straddle a fixed-window boundary and make the test flaky. The test for the supplied `orders` route (10 s window) waits until the burst can't cross a boundary.
+
+## Load balancing
+
+- **The strategy follows `balance`:** `round_robin` → `RoundRobin`, `weighted_round_robin` → `SmoothWeightedRoundRobin`. A route with one target (`url`, or a one-item `targets` list) uses `SingleTarget`, which has no state and no lock. `balance` defaults to `round_robin` when omitted.
+- **`round_robin` ignores weights.** That's the literal meaning of plain round robin, and the config gives each strategy its own name. A config that wants weights asks for `weighted_round_robin`. Weights must be integers ≥ 1; zero is rejected when the config loads.
+- **Weighted uses smooth weighted round robin** (nginx's algorithm) rather than repeating each target `weight` times in a row. Each pick adds every target's weight to a running score, picks the highest score (ties go to the earliest target in the config), and subtracts the total weight from the winner. Over any run of `sum(weights)` picks, each target gets exactly `weight` turns, and they're spread out: 3:1 gives `A A B A`, not `A A A B`, so the lighter target never waits a whole block. Tests check nginx's reference sequence for 5:1:1 and exact shares for several weight sets.
+- **Each route has its own balancing state.** Each route's `UpstreamProxy` builds its own balancer at startup, so two routes listing the same URLs rotate independently (`test_routes_balance_independently`).
+- **Thread safety:** each balancer has one lock, held only while it updates its rotation position or scores. `UpstreamProxy` calls `choose()` and gets the target after the lock is released, so all network I/O runs unlocked. Tests:
+  - 50 threads × 60 picks give exact counts (no lost updates).
+  - 40 concurrent HTTP requests on a 3:1 route reach the mocks exactly 30/10.
+  - Four 1-second upstream calls through one balancer finish in about 1 s, not 4 s, so the lock isn't held during the upstream call.
+- **For the supplied config,** `/api/products` sends `A A B A …` across `:3003`/`:3004`. 80 real requests reach them exactly 60/20, and `strip_prefix` applies on both targets. (80, not more, keeps the test under the supplied global default of 100 requests per IP per minute.)
+- **Limitation: dead targets are not skipped.** `health_check` and `retry` aren't implemented, so a dead target still gets its turn and returns 502 for that request (`test_failed_target_is_not_skipped`). The other targets are unaffected. Passive failure tracking plus `health_check` would let the balancer skip unhealthy targets. That's the natural next step, and the `Balancer.choose()` interface leaves room for it.
 
 ## Request hardening (after independent review)
 
@@ -133,7 +146,7 @@ The whole supplied config must load, including features that aren't built yet. M
 |---|---|
 | `auth` | *(Now implemented.)* Until it was built, the route returned **503** `{"error": "feature_unavailable"}` so a protected upstream was never exposed without its check. |
 | `rate_limit` / `global_rate_limit` | *(Now implemented.)* Until it was built, limits were parsed and validated but not enforced. |
-| Multiple `targets` | All traffic goes to the first target. |
+| Multiple `targets` | *(Now implemented.)* Until it was built, all traffic went to the first target. |
 | `retry`, `circuit_breaker`, `request_transform`, `response_transform`, `health_check` | Accepted as raw data and ignored. Requests are tried once and passed through unchanged. |
 
 ## Current state
@@ -148,7 +161,7 @@ The whole supplied config must load, including features that aren't built yet. M
 | 502/504 error mapping | Done |
 | `auth` (API key) | Done |
 | `rate_limit` / `global_rate_limit` (fixed and sliding window, `per: ip` and `per: global`) | Done |
-| Load balancing (`targets`, `balance`) | Parsed; all traffic goes to the first target |
+| Load balancing (`targets`, `balance`: `round_robin` and smooth `weighted_round_robin`) | Done. Unhealthy targets are not skipped (no health checks yet). |
 | `retry`, `circuit_breaker`, transforms, `health_check` | Accepted and ignored, with a startup warning |
 
 ## Testing approach
@@ -159,10 +172,11 @@ Integration tests run over real sockets: a real gateway in front of real mock up
 - An alternative YAML file with different paths, ports, methods, timeouts and base paths.
 - The actual `python -m gatewaykit` entry point, started as a subprocess.
 
-Unit tests cover config parsing, the router, path rewriting, and the rate limiters (using a fake clock, plus thread-race tests).
+Unit tests cover config parsing, the router, path rewriting, the rate limiters (using a fake clock, plus thread-race tests), and the balancers (exact pick sequences and concurrent selection).
 
 ## Next steps (beyond the planned milestones)
 
+- **Health-aware balancing:** implement `health_check` (active probes) and passive failure counting, and have balancers skip unhealthy targets. Pair it with `retry` so a failed attempt goes to a different target.
 - **Upstream connection pooling with keep-alive.** Opening a TCP connection per request is the biggest latency cost.
 - **Streaming bodies** for routes without transforms, so large responses aren't held in memory.
 - **Defend against slow clients:** a total deadline for reading request headers and body, plus a cap on concurrent connections or a bounded worker pool. Today only per-read idle timeouts exist (see "Request hardening").

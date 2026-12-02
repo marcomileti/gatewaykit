@@ -22,6 +22,7 @@ import logging
 import socket
 import time
 
+from .balancer import make_balancer
 from .config import RouteConfig, Target
 from .pipeline import Request, Response, strip_hop_by_hop, without_headers
 
@@ -55,9 +56,12 @@ class UpstreamProxy:
     def __init__(self, route: RouteConfig, timeout: float):
         self.route = route
         self.timeout = timeout
+        # One balancer per route proxy: balancing state is never shared between routes.
+        self.balancer = make_balancer(route.upstream)
 
     def __call__(self, request: Request) -> Response:
-        target = self._choose_target()
+        # choose() takes and releases the balancer's lock; all I/O below runs unlocked.
+        target = self.balancer.choose()
         path = target.base_path + rewrite_path(self.route.path, request.path, self.route.strip_prefix)
         if request.query:
             path = f"{path}?{request.query}"
@@ -70,10 +74,6 @@ class UpstreamProxy:
         except UpstreamError as exc:
             log.warning("upstream %s failed: %s %s: %s", target.url, request.method, path, exc)
             return Response.error(502, "bad_gateway", "upstream service is unavailable or sent an invalid response")
-
-    def _choose_target(self) -> Target:
-        # Load balancing is not implemented yet; see DECISIONS.md.
-        return self.route.upstream.targets[0]
 
     def _exchange(self, target: Target, request: Request, path: str) -> Response:
         deadline = time.monotonic() + self.timeout

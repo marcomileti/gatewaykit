@@ -80,13 +80,6 @@ def build_route_handler(route: RouteConfig, config: GatewayConfig) -> Handler:
     else:
         middlewares += [m for m in (limiter, auth) if m is not None]
 
-    if len(route.upstream.targets) > 1:
-        log.warning(
-            "route %s: load balancing is not implemented yet; all traffic goes to %s",
-            route.path,
-            route.upstream.targets[0].url,
-        )
-
     for section in route.unsupported:
         log.warning("route %s: %r is not implemented; section ignored", route.path, section)
 
