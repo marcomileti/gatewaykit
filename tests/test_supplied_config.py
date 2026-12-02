@@ -1,0 +1,87 @@
+"""End-to-end against the supplied gateway.yaml, with mocks on the ports it names.
+
+Upstream ports are read from the config rather than hardcoded. The gateway
+itself binds an ephemeral port so tests don't collide with anything on 8080.
+"""
+
+from pathlib import Path
+
+import pytest
+
+from gatewaykit.config import load_config
+from mock_upstream import start_mock_upstream
+from tests.conftest import running_gateway, send
+
+CONFIG_PATH = Path(__file__).resolve().parent.parent / "gateway.yaml"
+
+
+@pytest.fixture(scope="module")
+def config():
+    return load_config(CONFIG_PATH)
+
+
+@pytest.fixture(scope="module")
+def upstreams(config):
+    ports = sorted({t.port for r in config.routes for t in r.upstream.targets})
+    started = []
+    try:
+        for port in ports:
+            try:
+                started.append(start_mock_upstream(port, host="::"))
+            except OSError as exc:
+                pytest.skip(f"upstream port {port} from gateway.yaml is unavailable: {exc}")
+        yield {s.port: s for s in started}
+    finally:
+        for s in started:
+            s.stop()
+
+
+@pytest.fixture(scope="module")
+def gateway(config, upstreams):
+    with running_gateway(config) as port:
+        yield port
+
+
+def test_config_port_is_8080(config):
+    assert config.port == 8080
+
+
+def test_health(gateway):
+    res = send(gateway, "GET", "/health")
+    assert res.status == 200
+    assert res.json()["status"] == "healthy"
+
+
+def test_users_route_proxies_without_stripping(gateway):
+    res = send(gateway, "GET", "/api/users/7?active=1")
+    assert res.status == 200
+    echo = res.json()
+    assert echo["upstream"] == "upstream-3001"
+    assert echo["path"] == "/api/users/7"
+    assert echo["query"] == "active=1"
+
+
+def test_orders_accepts_put(gateway):
+    res = send(gateway, "PUT", "/api/orders/1", body=b'{"qty": 2}')
+    assert res.json()["upstream"] == "upstream-3002"
+    assert res.json()["body"] == '{"qty": 2}'
+
+
+def test_method_filtering(gateway):
+    res = send(gateway, "POST", "/api/products")
+    assert res.status == 405
+    assert res.headers["Allow"] == "GET"
+    assert send(gateway, "DELETE", "/api/users").status == 405
+
+
+def test_unmatched_routes_404(gateway):
+    assert send(gateway, "GET", "/api/unknown").status == 404
+    assert send(gateway, "GET", "/").status == 404
+
+
+def test_auth_route_fails_closed_until_auth_is_implemented(gateway, upstreams):
+    before = upstreams[3006].request_count
+    res = send(gateway, "GET", "/api/internal", headers={"X-API-Key": "sk_live_abc123"})
+    assert res.status == 503
+    assert res.json()["error"] == "feature_unavailable"
+    assert upstreams[3006].request_count == before  # never reached the protected upstream

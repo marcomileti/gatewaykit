@@ -14,6 +14,37 @@ Order of work, from most to least important:
 6. **Load balancing.**
 7. **Stretch features:** retry, circuit breaker, request/response transforms, active health checks.
 
+## Architecture
+
+```
+socket ─► server.py ─► gateway.py ─────────► route pipeline ─────────► proxy.py ─► upstream
+          parse and    /health, router       [middleware...]           terminal
+          frame HTTP   404/405, 500 guard    built once per route      handler
+```
+
+- **`server.py` handles the HTTP wire protocol and nothing else.** It reads request bodies (Content-Length or chunked), enforces the body size limit, rejects requests that carry both `Transfer-Encoding` and `Content-Length` (a request-smuggling risk), and always writes an exact `Content-Length`. It uses `ThreadingHTTPServer` with HTTP/1.1 keep-alive and a 60-second idle timeout, so slow clients can't hold threads open indefinitely.
+- **`gateway.py` dispatches requests and doesn't touch sockets.** `Gateway.handle(Request) -> Response` answers `/health` itself, resolves the route, and runs that route's pre-built handler. Any exception that escapes a pipeline becomes a 500 and is logged.
+- **`pipeline.py`:** a middleware is a plain callable `(request, next_handler) -> Response`. `chain()` wraps the middlewares around the proxy. I chose this over a class hierarchy, a plugin registry, or a separate before/after hook system because it's the smallest abstraction that still covers every feature in the schema:
+  - **Short-circuit** by returning a response without calling `next_handler`: auth, rate limiting, an open circuit breaker.
+  - **Wrap the call**: retry, circuit-breaker bookkeeping.
+  - **Change the request or response**: transforms.
+
+  Adding a feature means one callable plus one line in `build_route_handler`.
+- **Each route's handler is built once at startup**, so per-request work is only what the request itself needs. Each feature's state (rate-limit buckets, balancer position, breaker state) will belong to the object for that route, not to a global.
+- **`router.py`:** the longest matching prefix wins, matching only on whole path segments, so `/api/users` does not match `/api/usersettings`. Order in the config doesn't matter. If the longest matching route doesn't allow the method, the answer is 405, even when a shorter route would allow it: the most specific route owns the path.
+- **Header handling:** headers are kept as lists of `(name, value)` pairs, so duplicates such as multiple `Set-Cookie` headers survive. Hop-by-hop headers are removed in both directions, including any named in the `Connection` header.
+
+## Baseline decisions
+
+- **Port:** the gateway listens on `gateway.port` from the config, or 8080 if it's missing. `--port` overrides it (tests use this). The config path comes from the command-line argument or the `GATEWAYKIT_CONFIG` environment variable.
+- **`/health` always belongs to the gateway**, even if a configured route such as `/` would match it. `GET` and `HEAD` are allowed; other methods get 405.
+- **Error responses are JSON:** `{"error": "<code>", "message": "..."}`. 405 responses include an `Allow` header.
+- **Paths containing `.` or `..` segments are rejected with 400**, including percent-encoded forms like `%2e%2e`. Without this, `/api/public/../internal` could match one route while the upstream resolves it to another.
+- **Forwarded headers:** the gateway sets `Host` to the upstream's address, appends the client IP to `X-Forwarded-For`, and sets `X-Forwarded-Host` and `X-Forwarded-Proto`.
+- **Response bodies are fully buffered, not streamed.** This is simpler, it guarantees an exact `Content-Length`, and response transforms will need the whole body anyway. The cost is memory use and latency on very large responses (see "Next steps").
+- **One upstream connection per request**, closed in `finally` on every code path. There's no connection pooling yet (see "Next steps").
+- **Limits:** request bodies are capped at 10 MiB (larger ones get 413). The listen backlog is raised from Python's default of 5 to 128, so bursts of concurrent requests aren't refused.
+
 ## Config handling
 
 - The YAML is parsed into frozen dataclasses once, at startup. A malformed config stops the gateway with exit code 2 and a message naming the exact field, for example `routes[1].upstream.timeout: invalid duration '5x'`. It fails at startup rather than on the first request.
